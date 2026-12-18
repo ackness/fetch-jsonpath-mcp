@@ -305,8 +305,8 @@ async def fetch_url_content(
             return "" if as_json else extract_text_content("", output_format)
 
         try:
-            text_content = raw_bytes.decode(encoding)
-        except (UnicodeDecodeError, LookupError):
+            text_content = raw_bytes.decode(encoding, errors="replace")
+        except LookupError:
             text_content = raw_bytes.decode("utf-8", errors="replace")
 
         if as_json:

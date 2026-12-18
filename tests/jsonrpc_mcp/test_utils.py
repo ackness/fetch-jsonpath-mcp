@@ -200,6 +200,29 @@ async def test_fetch_url_content_allows_compressed_response_whose_decoded_body_f
 
 
 @pytest.mark.asyncio
+async def test_fetch_url_content_preserves_valid_non_utf8_text_with_invalid_byte():
+    """Test that a malformed byte in a non-UTF-8 response does not garble valid characters."""
+    # GBK for "你好" is b"\xc4\xe3\xba\xc3"; append an invalid trailing lead byte b"\xff"
+    body = "你好".encode("gbk") + b"\xff"
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Type": "text/plain; charset=gbk"},
+            content=body,
+        )
+    )
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with patch("httpx.AsyncClient", side_effect=client_factory):
+        result = await fetch_url_content("http://example.com", as_json=False, output_format="raw_html")
+        assert result.startswith("你好")
+
+
+@pytest.mark.asyncio
 async def test_batch_fetch_urls_mixed_results():
     """Test batch fetching with some failures"""
     
