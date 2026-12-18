@@ -281,15 +281,16 @@ async def fetch_url_content(
         async with client.stream(method, url, **request_kwargs) as response:
             response.raise_for_status()
 
-            # Reject oversized responses early if Content-Length is declared
-            content_length_header = response.headers.get("content-length")
-            if content_length_header is not None:
-                try:
-                    declared_size = int(content_length_header)
-                except ValueError:
-                    declared_size = None
-                if declared_size is not None and declared_size > max_size:
-                    raise ValueError(f"Response size ({declared_size} bytes) exceeds maximum allowed ({max_size} bytes)")
+            # Reject oversized uncompressed non-HEAD responses early if Content-Length is declared
+            if method != "HEAD" and not response.headers.get("content-encoding"):
+                content_length_header = response.headers.get("content-length")
+                if content_length_header is not None:
+                    try:
+                        declared_size = int(content_length_header)
+                    except ValueError:
+                        declared_size = None
+                    if declared_size is not None and declared_size > max_size:
+                        raise ValueError(f"Response size ({declared_size} bytes) exceeds maximum allowed ({max_size} bytes)")
 
             # Stream decompressed bytes with incremental size cap (protects against chunked streams & zip bombs)
             chunks = bytearray()

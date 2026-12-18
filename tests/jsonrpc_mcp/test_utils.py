@@ -152,6 +152,54 @@ async def test_fetch_url_content_blocks_decompression_bomb():
 
 
 @pytest.mark.asyncio
+async def test_fetch_url_content_allows_head_with_large_content_length():
+    """Test that HEAD responses advertising a large GET Content-Length are not falsely rejected."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, headers={"Content-Length": "999999"}, content=b"")
+    )
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        result = await fetch_url_content("http://example.com", as_json=False, method="HEAD")
+        assert result == ""
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_allows_compressed_response_whose_decoded_body_fits():
+    """Test that compressed responses are checked by decoded size, not encoded Content-Length."""
+    raw = b'{"ok": true}'
+    compressed = gzip.compress(raw)
+    assert len(compressed) > len(raw)
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip", "Content-Length": str(len(compressed))},
+            content=compressed,
+        )
+    )
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": str(len(raw))}),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        result = await fetch_url_content("http://example.com", as_json=True)
+        assert result == '{"ok": true}'
+
+
+@pytest.mark.asyncio
 async def test_batch_fetch_urls_mixed_results():
     """Test batch fetching with some failures"""
     
