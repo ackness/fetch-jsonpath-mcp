@@ -270,76 +270,59 @@ async def fetch_url_content(
             config["headers"] = headers
     
     async with httpx.AsyncClient(**config) as client:
-        # Handle different HTTP methods
         method = method.upper()
-        
-        if method == "GET":
-            response = await client.get(url)
-        elif method == "POST":
+        request_kwargs: dict[str, Any] = {}
+        if method not in {"GET", "DELETE", "HEAD", "OPTIONS"} and data is not None:
             if isinstance(data, dict):
-                response = await client.post(url, json=data)
+                request_kwargs["json"] = data
             else:
-                response = await client.post(url, content=data)
-        elif method == "PUT":
-            if isinstance(data, dict):
-                response = await client.put(url, json=data)
-            else:
-                response = await client.put(url, content=data)
-        elif method == "DELETE":
-            response = await client.delete(url)
-        elif method == "PATCH":
-            if isinstance(data, dict):
-                response = await client.patch(url, json=data)
-            else:
-                response = await client.patch(url, content=data)
-        elif method == "HEAD":
-            response = await client.head(url)
-        elif method == "OPTIONS":
-            response = await client.options(url)
-        else:
-            # For any other method, use the generic request method
-            if isinstance(data, dict):
-                response = await client.request(method, url, json=data)
-            else:
-                response = await client.request(method, url, content=data)
-        
-        response.raise_for_status()
-        
-        # Check response size
-        content_length = len(response.content)
-        if content_length > max_size:
-            raise ValueError(f"Response size ({content_length} bytes) exceeds maximum allowed ({max_size} bytes)")
-        
+                request_kwargs["content"] = data
+
+        async with client.stream(method, url, **request_kwargs) as response:
+            response.raise_for_status()
+
+            # Reject oversized responses early if Content-Length is declared
+            content_length_header = response.headers.get("content-length")
+            if content_length_header is not None:
+                try:
+                    declared_size = int(content_length_header)
+                except ValueError:
+                    declared_size = None
+                if declared_size is not None and declared_size > max_size:
+                    raise ValueError(f"Response size ({declared_size} bytes) exceeds maximum allowed ({max_size} bytes)")
+
+            # Stream decompressed bytes with incremental size cap (protects against chunked streams & zip bombs)
+            chunks = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(chunks) + len(chunk) > max_size:
+                    raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+                chunks.extend(chunk)
+            raw_bytes = bytes(chunks)
+            encoding = response.encoding or "utf-8"
+
+        if not raw_bytes:
+            return "" if as_json else extract_text_content("", output_format)
+
+        try:
+            text_content = raw_bytes.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            text_content = raw_bytes.decode("utf-8", errors="replace")
+
         if as_json:
-            # For JSON responses, use response.text directly (no compression expected)
-            content_to_parse = response.text
-            if not content_to_parse:
-                # If response.text is empty, try decoding content directly
-                try:
-                    content_to_parse = response.content.decode('utf-8')
-                except UnicodeDecodeError:
-                    content_to_parse = ""
-            
-            if content_to_parse:
-                try:
-                    json.loads(content_to_parse)
-                    return content_to_parse
-                except json.JSONDecodeError:
-                    # If text parsing fails, try content decoding as fallback
-                    if content_to_parse == response.text:
-                        try:
-                            fallback_content = response.content.decode('utf-8')
-                            json.loads(fallback_content)
-                            return fallback_content
-                        except (json.JSONDecodeError, UnicodeDecodeError):
-                            pass
-                    raise json.JSONDecodeError("Response is not valid JSON", content_to_parse, 0)
-            else:
-                # Empty response
-                return ""
+            try:
+                json.loads(text_content)
+                return text_content
+            except json.JSONDecodeError:
+                if encoding.lower() != "utf-8":
+                    try:
+                        fallback_content = raw_bytes.decode("utf-8")
+                        json.loads(fallback_content)
+                        return fallback_content
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        pass
+                raise json.JSONDecodeError("Response is not valid JSON", text_content, 0)
         else:
-            # For text content, apply format conversion
-            return extract_text_content(response.text, output_format)
+            return extract_text_content(text_content, output_format)
 
 
 async def batch_fetch_urls(requests: list[str | dict[str, Any]], as_json: bool = True, output_format: str = "markdown") -> list[dict[str, Any]]:

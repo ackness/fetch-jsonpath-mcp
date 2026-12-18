@@ -1,6 +1,8 @@
+import gzip
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
+import httpx
 import pytest
 
 from jsonrpc_mcp.utils import batch_extract_json, batch_fetch_urls, fetch_url_content, get_http_client_config
@@ -32,12 +34,14 @@ async def test_get_http_client_config():
 @pytest.mark.asyncio
 async def test_fetch_url_content_json():
     """Test fetching JSON content with validation"""
-    mock_response = AsyncMock()
-    mock_response.text = '{"valid": "json"}'
-    mock_response.raise_for_status = AsyncMock()
-    
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.get.return_value = mock_response
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text='{"valid": "json"}'))
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with patch("httpx.AsyncClient", side_effect=client_factory):
         result = await fetch_url_content("http://example.com", as_json=True)
         assert result == '{"valid": "json"}'
 
@@ -45,15 +49,106 @@ async def test_fetch_url_content_json():
 @pytest.mark.asyncio
 async def test_fetch_url_content_invalid_json():
     """Test fetching invalid JSON content raises error"""
-    mock_response = AsyncMock()
-    mock_response.text = 'not valid json'
-    mock_response.raise_for_status = AsyncMock()
-    
-    with patch('httpx.AsyncClient') as mock_client:
-        mock_client.return_value.__aenter__.return_value.get.return_value = mock_response
-        
-        with pytest.raises(Exception):
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text="not valid json"))
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with patch("httpx.AsyncClient", side_effect=client_factory):
+        with pytest.raises(json.JSONDecodeError):
             await fetch_url_content("http://example.com", as_json=True)
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_rejects_oversized_content_length_without_reading_body():
+    """Test that oversized Content-Length is rejected before consuming the response stream."""
+    chunks_yielded = 0
+
+    class CountingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_yielded
+            chunks_yielded += 1
+            yield b"x" * 100
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Length": "999999"},
+            stream=CountingStream(),
+        )
+    )
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        with pytest.raises(ValueError, match="exceeds maximum allowed"):
+            await fetch_url_content("http://example.com", as_json=False)
+
+    assert chunks_yielded == 0
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_aborts_oversized_stream_early():
+    """Test that chunked streams exceeding max_size abort before reading the full body."""
+    chunks_yielded = 0
+
+    class LargeStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_yielded
+            for _ in range(100):
+                chunks_yielded += 1
+                yield b"a" * 30
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=LargeStream()))
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        with pytest.raises(ValueError, match="exceeds maximum allowed"):
+            await fetch_url_content("http://example.com", as_json=False)
+
+    assert chunks_yielded < 10
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_blocks_decompression_bomb():
+    """Test that decompressed response size is enforced against max_size."""
+    compressed = gzip.compress(b"A" * 5000)
+    assert len(compressed) < 100
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            content=compressed,
+        )
+    )
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        with pytest.raises(ValueError, match="exceeds maximum allowed"):
+            await fetch_url_content("http://example.com", as_json=False)
 
 
 @pytest.mark.asyncio
