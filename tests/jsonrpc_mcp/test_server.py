@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
 import httpx
+import mcp.types as types
 import pytest
 
 from jsonrpc_mcp.server import handle_call_tool, handle_get_json
@@ -154,3 +155,24 @@ async def test_handle_call_tool_batch_missing_params():
     
     result = await handle_call_tool("batch-fetch-text", {})
     assert "Missing or empty 'requests' array" in result[0].text
+
+
+@pytest.mark.asyncio
+async def test_handle_call_tool_batch_oversized_sets_is_error():
+    """Test that oversized batch tool calls return CallToolResult with isError=True."""
+    with patch.dict("os.environ", {"JSONRPC_MCP_MAX_BATCH_SIZE": "1"}):
+        res_json = await handle_call_tool(
+            "batch-fetch-json",
+            {"requests": [{"url": "http://a.example"}, {"url": "http://b.example"}]},
+        )
+        assert isinstance(res_json, types.CallToolResult)
+        assert res_json.isError is True
+        assert "exceeds maximum allowed" in res_json.content[0].text
+
+        res_text = await handle_call_tool(
+            "batch-fetch-text",
+            {"requests": ["http://a.example", "http://b.example"]},
+        )
+        assert isinstance(res_text, types.CallToolResult)
+        assert res_text.isError is True
+        assert "exceeds maximum allowed" in res_text.content[0].text

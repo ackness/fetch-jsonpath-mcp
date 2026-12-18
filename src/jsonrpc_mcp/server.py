@@ -199,7 +199,7 @@ async def handle_list_tools() -> list[types.Tool]:
 
 
 @server.call_tool()
-async def handle_call_tool(tool_name: str, args: dict) -> list[types.TextContent]:
+async def handle_call_tool(tool_name: str, args: dict) -> list[types.TextContent] | types.CallToolResult:
     try:
         if tool_name == "fetch-json":
             url = args.get("url")
@@ -244,7 +244,10 @@ async def handle_call_tool(tool_name: str, args: dict) -> list[types.TextContent
         else:
             result = f"Unknown tool: {tool_name}"
     except Exception as e:
-        result = f"Failed to call tool, error: {e}"
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"Failed to call tool, error: {e}")],
+            isError=True,
+        )
 
     return [types.TextContent(type="text", text=result)]
 

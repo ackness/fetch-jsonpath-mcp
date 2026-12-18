@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from jsonrpc_mcp.utils import (
+    _get_batch_limits,
     _SSRFProtectedNetworkBackend,
     batch_extract_json,
     batch_fetch_urls,
@@ -577,6 +578,96 @@ async def test_extract_json_fallback_to_basic_parser():
     
     result = extract_json(test_data, "$.array[*]")
     assert result == [1, 2, 3, 4, 5]
+
+
+def test_get_batch_limits_env_and_defaults():
+    """Test batch limit configuration parsing and fallback defaults."""
+    with patch.dict("os.environ", {"JSONRPC_MCP_MAX_BATCH_SIZE": "25", "JSONRPC_MCP_MAX_CONCURRENCY": "4"}):
+        assert _get_batch_limits() == (25, 4)
+
+    with patch.dict("os.environ", {"JSONRPC_MCP_MAX_BATCH_SIZE": "invalid", "JSONRPC_MCP_MAX_CONCURRENCY": "0"}):
+        assert _get_batch_limits() == (50, 10)
+
+    with patch.dict("os.environ", {"JSONRPC_MCP_MAX_BATCH_SIZE": "9999", "JSONRPC_MCP_MAX_CONCURRENCY": "999"}):
+        assert _get_batch_limits() == (50, 10)
+
+
+@pytest.mark.asyncio
+async def test_batch_fetch_urls_rejects_oversized_batch():
+    """Test that batch_fetch_urls rejects batches larger than JSONRPC_MCP_MAX_BATCH_SIZE."""
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_BATCH_SIZE": "2"}),
+        patch("jsonrpc_mcp.utils.fetch_url_content") as mock_fetch,
+    ):
+        with pytest.raises(ValueError, match="exceeds maximum allowed"):
+            await batch_fetch_urls(["http://a.example", "http://b.example", "http://c.example"])
+        mock_fetch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_batch_extract_json_rejects_oversized_batch():
+    """Test that batch_extract_json rejects batches larger than JSONRPC_MCP_MAX_BATCH_SIZE."""
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_BATCH_SIZE": "2"}),
+        patch("jsonrpc_mcp.utils.fetch_url_content") as mock_fetch,
+    ):
+        with pytest.raises(ValueError, match="exceeds maximum allowed"):
+            await batch_extract_json([
+                {"url": "http://a.example"},
+                {"url": "http://b.example"},
+                {"url": "http://c.example"},
+            ])
+        mock_fetch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_batch_fetch_urls_enforces_concurrency_limit():
+    """Test that batch_fetch_urls caps concurrent in-flight requests."""
+    active = 0
+    peak = 0
+
+    async def slow_fetch(url, **kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.02)
+        active -= 1
+        return f"ok:{url}"
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_CONCURRENCY": "2"}),
+        patch("jsonrpc_mcp.utils.fetch_url_content", side_effect=slow_fetch),
+    ):
+        results = await batch_fetch_urls([f"http://u{i}.example" for i in range(6)], as_json=False)
+
+    assert len(results) == 6
+    assert all(r["success"] for r in results)
+    assert peak <= 2
+
+
+@pytest.mark.asyncio
+async def test_batch_extract_json_enforces_concurrency_limit():
+    """Test that batch_extract_json caps concurrent in-flight requests."""
+    active = 0
+    peak = 0
+
+    async def slow_fetch(url, **kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.02)
+        active -= 1
+        return '{"v": 1}'
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_CONCURRENCY": "2"}),
+        patch("jsonrpc_mcp.utils.fetch_url_content", side_effect=slow_fetch),
+    ):
+        results = await batch_extract_json([{"url": f"http://u{i}.example", "pattern": "v"} for i in range(6)])
+
+    assert len(results) == 6
+    assert all(r["success"] for r in results)
+    assert peak <= 2
 
 
 @pytest.mark.parametrize(
