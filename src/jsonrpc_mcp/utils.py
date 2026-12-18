@@ -1,8 +1,12 @@
 import asyncio
+import ipaddress
 import json
+import socket
+import urllib.parse
 import zlib
 from typing import Any
 
+import httpcore
 import httpx
 from bs4 import BeautifulSoup
 from jsonpath_ng import parse
@@ -200,34 +204,186 @@ async def get_http_client_config() -> dict[str, Any]:
     }
 
 
-def validate_url(url: str) -> None:
-    """Validate URL for security and format."""
-    import urllib.parse
-    
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+
+
+def _check_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+    """Raise ValueError if the IP address is not a globally routable unicast address."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _NAT64_WELL_KNOWN_PREFIX:
+            embedded_ipv4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            _check_ip_allowed(embedded_ipv4)
+            return
+        if ip.is_site_local:
+            raise ValueError(f"Access to site-local address '{ip}' is not allowed")
+        if ip.ipv4_mapped is not None:
+            _check_ip_allowed(ip.ipv4_mapped)
+        if ip.sixtofour is not None:
+            _check_ip_allowed(ip.sixtofour)
+        if ip.teredo is not None:
+            for embedded in ip.teredo:
+                _check_ip_allowed(embedded)
+
+    if ip.is_loopback:
+        raise ValueError(f"Access to loopback address '{ip}' is not allowed")
+    if ip.is_unspecified:
+        raise ValueError(f"Access to unspecified address '{ip}' is not allowed")
+    if ip.is_link_local:
+        raise ValueError(f"Access to link-local address '{ip}' is not allowed")
+    if ip.is_private:
+        raise ValueError(f"Access to private network address '{ip}' is not allowed")
+    if ip.is_multicast:
+        raise ValueError(f"Access to multicast address '{ip}' is not allowed")
+    if ip.is_reserved:
+        raise ValueError(f"Access to reserved address '{ip}' is not allowed")
+    if not ip.is_global:
+        raise ValueError(f"Access to non-global address '{ip}' is not allowed")
+
+
+def _parse_and_check_url(url: str) -> tuple[str, int]:
+    """Parse URL and validate scheme, hostname, and port."""
     if not url or not isinstance(url, str):
         raise ValueError("URL must be a non-empty string")
-    
-    # Parse URL
+
     parsed = urllib.parse.urlparse(url)
-    
-    # Must have valid scheme
-    if parsed.scheme not in ("http", "https"):
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
         raise ValueError("URL must use http or https protocol")
-    
-    # Must have hostname
-    if not parsed.netloc:
-        raise ValueError("URL must have a valid hostname")
-    
-    # Prevent local network access (basic protection)
+
     hostname = parsed.hostname
-    if hostname:
-        # Block localhost and local IPs
-        if hostname.lower() in ("localhost", "127.0.0.1", "::1"):
-            raise ValueError("Access to localhost is not allowed")
-        
-        # Block private network ranges (basic check)
-        if hostname.startswith(("192.168.", "10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.20.", "172.21.", "172.22.", "172.23.", "172.24.", "172.25.", "172.26.", "172.27.", "172.28.", "172.29.", "172.30.", "172.31.")):
-            raise ValueError("Access to private networks is not allowed")
+    if not parsed.netloc or not hostname:
+        raise ValueError("URL must have a valid hostname")
+
+    normalized = hostname.rstrip(".").lower()
+    if not normalized:
+        raise ValueError("URL must have a valid hostname")
+
+    if normalized == "localhost" or normalized.endswith(".localhost"):
+        raise ValueError("Access to localhost is not allowed")
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return hostname, port
+
+
+def _validate_addr_infos(hostname: str, addr_infos: list[Any]) -> list[str]:
+    """Validate all resolved IP addresses and return deduplicated IP strings."""
+    if not addr_infos:
+        raise ValueError(f"Failed to resolve hostname '{hostname}'")
+
+    resolved_ips: list[str] = []
+    seen: set[str] = set()
+    for info in addr_infos:
+        ip_str = info[4][0]
+        if ip_str not in seen:
+            seen.add(ip_str)
+            _check_ip_allowed(ipaddress.ip_address(ip_str))
+            resolved_ips.append(ip_str)
+    return resolved_ips
+
+
+def _try_parse_ip_literal(hostname: str) -> str | None:
+    """If hostname is a strict IP literal, validate and return it; otherwise return None."""
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        return None
+    _check_ip_allowed(ip)
+    return str(ip)
+
+
+def validate_url(url: str) -> None:
+    """Validate URL for security and format, resolving the host and checking all resulting IPs."""
+    hostname, port = _parse_and_check_url(url)
+
+    if _try_parse_ip_literal(hostname) is not None:
+        return
+
+    try:
+        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Failed to resolve hostname '{hostname}': {exc}") from exc
+
+    _validate_addr_infos(hostname, addr_infos)
+
+
+async def _async_resolve_and_validate_host(
+    hostname: str,
+    port: int,
+    timeout: float | None = None,
+) -> list[str]:
+    """Asynchronously resolve hostname and validate every resulting IP address."""
+    normalized = hostname.rstrip(".").lower()
+    if normalized == "localhost" or normalized.endswith(".localhost"):
+        raise ValueError("Access to localhost is not allowed")
+
+    ip_literal = _try_parse_ip_literal(hostname)
+    if ip_literal is not None:
+        return [ip_literal]
+
+    loop = asyncio.get_running_loop()
+    try:
+        coro = loop.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        addr_infos = await asyncio.wait_for(coro, timeout=timeout) if timeout is not None else await coro
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        raise httpx.ConnectTimeout(f"Timed out resolving hostname '{hostname}'") from exc
+    except OSError as exc:
+        raise ValueError(f"Failed to resolve hostname '{hostname}': {exc}") from exc
+
+    return _validate_addr_infos(hostname, addr_infos)
+
+
+async def _async_validate_url(url: str, timeout: float | None = None) -> list[str]:
+    """Asynchronously validate a URL and all IP addresses its hostname resolves to."""
+    hostname, port = _parse_and_check_url(url)
+    return await _async_resolve_and_validate_host(hostname, port, timeout=timeout)
+
+
+class _SSRFProtectedNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Network backend that resolves DNS, validates all IPs, and pins the connection to a validated IP."""
+
+    def __init__(self, backend: httpcore.AsyncNetworkBackend) -> None:
+        self._backend = backend
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        resolved_ips = await _async_resolve_and_validate_host(host, port, timeout=timeout)
+        last_exc: Exception | None = None
+        for ip in resolved_ips:
+            try:
+                return await self._backend.connect_tcp(
+                    host=ip,
+                    port=port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise ValueError("Access to Unix domain sockets is not allowed")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._backend.sleep(seconds)
+
+
+def _make_zlib_decompressor(encoding: str, raw_deflate: bool = False) -> Any:
+    if encoding in {"gzip", "x-gzip"}:
+        return zlib.decompressobj(16 + zlib.MAX_WBITS)
+    return zlib.decompressobj(-zlib.MAX_WBITS if raw_deflate else zlib.MAX_WBITS)
 
 
 async def _read_response_bytes_bounded(response: httpx.Response, max_size: int) -> bytes:
@@ -240,8 +396,9 @@ async def _read_response_bytes_bounded(response: httpx.Response, max_size: int) 
 
     raw_encoding = response.headers.get("content-encoding", "").strip().lower()
     encodings = [enc.strip() for enc in raw_encoding.split(",") if enc.strip()] if raw_encoding else []
+    active_encodings = [enc for enc in encodings if enc != "identity"]
 
-    if not encodings or encodings == ["identity"]:
+    if not active_encodings:
         chunks = bytearray()
         async for chunk in response.aiter_raw():
             if len(chunks) + len(chunk) > max_size:
@@ -249,40 +406,76 @@ async def _read_response_bytes_bounded(response: httpx.Response, max_size: int) 
             chunks.extend(chunk)
         return bytes(chunks)
 
-    if len(encodings) == 1 and encodings[0] in {"gzip", "x-gzip", "deflate"}:
-        enc = encodings[0]
-        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS if enc in {"gzip", "x-gzip"} else zlib.MAX_WBITS)
-        tried_raw_deflate = False
+    # RFC 9110: Content-Encoding values are applied in order, so decode in reverse order.
+    if all(enc in {"gzip", "x-gzip", "deflate"} for enc in active_encodings):
+        # Cap stacked encoding depth to prevent CPU/memory amplification.
+        if len(active_encodings) > 4:
+            raise ValueError("Too many Content-Encoding layers")
+        stages: list[dict[str, Any]] = [
+            {
+                "enc": enc,
+                "decompressor": _make_zlib_decompressor(enc),
+                "tried_raw_deflate": False,
+                "produced": 0,
+            }
+            for enc in reversed(active_encodings)
+        ]
+
+        def _feed_stage(stage: dict[str, Any], data: bytes) -> bytes:
+            if not data or stage["decompressor"].eof:
+                return b""
+            remaining = max_size - stage["produced"]
+            if remaining < 0:
+                raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+            try:
+                out = stage["decompressor"].decompress(data, remaining + 1)
+            except zlib.error:
+                if stage["enc"] == "deflate" and not stage["tried_raw_deflate"] and stage["produced"] == 0:
+                    stage["tried_raw_deflate"] = True
+                    stage["decompressor"] = _make_zlib_decompressor("deflate", raw_deflate=True)
+                    out = stage["decompressor"].decompress(data, remaining + 1)
+                else:
+                    raise
+            if len(out) > remaining or stage["decompressor"].unconsumed_tail:
+                raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+            stage["produced"] += len(out)
+            return out
+
         chunks = bytearray()
         async for raw_chunk in response.aiter_raw():
             if not raw_chunk:
                 continue
-            remaining = max_size - len(chunks)
-            try:
-                out = decompressor.decompress(raw_chunk, remaining + 1)
-            except zlib.error:
-                if enc == "deflate" and not tried_raw_deflate and not chunks:
-                    tried_raw_deflate = True
-                    decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
-                    out = decompressor.decompress(raw_chunk, remaining + 1)
-                else:
-                    raise
-            if len(out) > remaining or decompressor.unconsumed_tail:
+            data = raw_chunk
+            for stage in stages:
+                data = _feed_stage(stage, data)
+                if not data:
+                    break
+            if data:
+                if len(chunks) + len(data) > max_size:
+                    raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+                chunks.extend(data)
+            if stages[0]["decompressor"].eof:
+                break
+
+        # Flush each stage in order with default small buffer (flush's arg is initial buffer size, not a cap).
+        for idx, stage in enumerate(stages):
+            tail = stage["decompressor"].flush()
+            remaining = max_size - stage["produced"]
+            if len(tail) > remaining:
                 raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
-            chunks.extend(out)
-        remaining = max_size - len(chunks)
-        tail = decompressor.flush(remaining + 1)
-        if len(tail) > remaining:
-            raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
-        chunks.extend(tail)
+            stage["produced"] += len(tail)
+            data = tail
+            for next_stage in stages[idx + 1 :]:
+                data = _feed_stage(next_stage, data)
+                if not data:
+                    break
+            if data:
+                if len(chunks) + len(data) > max_size:
+                    raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+                chunks.extend(data)
         return bytes(chunks)
 
-    chunks = bytearray()
-    async for chunk in response.aiter_bytes():
-        if len(chunks) + len(chunk) > max_size:
-            raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
-        chunks.extend(chunk)
-    return bytes(chunks)
+    raise ValueError(f"Unsupported Content-Encoding: {raw_encoding}")
 
 
 async def fetch_url_content(
@@ -312,22 +505,36 @@ async def fetch_url_content(
         json.JSONDecodeError: If as_json=True and content is not valid JSON
         ValueError: If URL is invalid or unsafe
     """
-    # Validate URL first
-    validate_url(url)
-    
     config = await get_http_client_config()
     max_size = config.pop("max_size", 10 * 1024 * 1024)  # Remove from client config
-    
+    timeout = config.get("timeout")
+
+    # Validate initial URL before creating HTTP client
+    await _async_validate_url(url, timeout=timeout)
+
     # Merge additional headers with config headers (user headers override defaults)
     if headers:
         if config.get("headers"):
             config["headers"].update(headers)
         else:
             config["headers"] = headers
-    
     follow_redirects = config.pop("follow_redirects", True)
 
+    # Validate every request hop (including redirects)
+    async def _validate_hop(request: httpx.Request) -> None:
+        await _async_validate_url(str(request.url), timeout=timeout)
+
+    existing_hooks = config.get("event_hooks") or {}
+    request_hooks = list(existing_hooks.get("request", []))
+    request_hooks.insert(0, _validate_hop)
+    config["event_hooks"] = {**existing_hooks, "request": request_hooks}
+
     async with httpx.AsyncClient(**config, follow_redirects=False) as client:
+        # Pin DNS resolution at TCP connect time on direct connections to prevent DNS rebinding
+        transport = getattr(client, "_transport", None)
+        if isinstance(transport, httpx.AsyncHTTPTransport) and isinstance(transport._pool, httpcore.AsyncConnectionPool):
+            transport._pool._network_backend = _SSRFProtectedNetworkBackend(transport._pool._network_backend)
+        # Handle different HTTP methods
         method = method.upper()
         request_kwargs: dict[str, Any] = {}
         if method not in {"GET", "DELETE", "HEAD", "OPTIONS"} and data is not None:

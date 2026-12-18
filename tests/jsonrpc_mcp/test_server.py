@@ -37,7 +37,10 @@ async def test_fetch_url_content_text():
         kwargs["transport"] = transport
         return real_async_client(**kwargs)
 
-    with patch("httpx.AsyncClient", side_effect=client_factory):
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
         result = await fetch_url_content("http://example.com", as_json=False)
         assert result == "Hello, World!"
 
@@ -57,7 +60,10 @@ async def test_batch_fetch_urls():
         kwargs["transport"] = transport
         return real_async_client(**kwargs)
 
-    with patch("httpx.AsyncClient", side_effect=client_factory):
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
         result = await batch_fetch_urls(["http://example1.com", "http://example2.com"], as_json=False)
 
         assert len(result) == 2
