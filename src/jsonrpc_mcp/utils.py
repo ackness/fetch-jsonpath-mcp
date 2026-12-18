@@ -203,9 +203,16 @@ async def get_http_client_config() -> dict[str, Any]:
     }
 
 
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+
+
 def _check_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
     """Raise ValueError if the IP address is not a globally routable unicast address."""
     if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _NAT64_WELL_KNOWN_PREFIX:
+            embedded_ipv4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            _check_ip_allowed(embedded_ipv4)
+            return
         if ip.is_site_local:
             raise ValueError(f"Access to site-local address '{ip}' is not allowed")
         if ip.ipv4_mapped is not None:
