@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from typing import Any
 
 import httpx
@@ -342,6 +343,27 @@ async def fetch_url_content(
             return extract_text_content(response.text, output_format)
 
 
+def _get_batch_limits() -> tuple[int, int]:
+    """Get batch request count and concurrency limits from environment variables."""
+    max_batch_str = os.getenv("JSONRPC_MCP_MAX_BATCH_SIZE", "").strip()
+    try:
+        max_batch_size = int(max_batch_str) if max_batch_str else 50
+        if max_batch_size <= 0 or max_batch_size > 500:
+            max_batch_size = 50
+    except ValueError:
+        max_batch_size = 50
+
+    max_concurrency_str = os.getenv("JSONRPC_MCP_MAX_CONCURRENCY", "").strip()
+    try:
+        max_concurrency = int(max_concurrency_str) if max_concurrency_str else 10
+        if max_concurrency <= 0 or max_concurrency > 100:
+            max_concurrency = 10
+    except ValueError:
+        max_concurrency = 10
+
+    return max_batch_size, max_concurrency
+
+
 async def batch_fetch_urls(requests: list[str | dict[str, Any]], as_json: bool = True, output_format: str = "markdown") -> list[dict[str, Any]]:
     """
     Batch fetch content from multiple URLs concurrently.
@@ -354,25 +376,32 @@ async def batch_fetch_urls(requests: list[str | dict[str, Any]], as_json: bool =
     Returns:
         List of dictionaries with 'url', 'success', 'content', and optional 'error' keys
     """
+    max_batch_size, max_concurrency = _get_batch_limits()
+    if len(requests) > max_batch_size:
+        raise ValueError(f"Batch size ({len(requests)}) exceeds maximum allowed ({max_batch_size})")
+
+    semaphore = asyncio.Semaphore(max_concurrency)
+
     async def fetch_single(request: str | dict[str, Any]) -> dict[str, Any]:
         try:
-            if isinstance(request, str):
-                # Simple URL string
-                content = await fetch_url_content(request, as_json=as_json, output_format=output_format)
-                return {"url": request, "success": True, "content": content}
-            else:
-                # Request object with additional parameters
-                url = request.get("url", "")
-                method = request.get("method", "GET")
-                data = request.get("data")
-                headers = request.get("headers")
-                request_output_format = request.get("output_format", output_format)
-                
-                content = await fetch_url_content(
-                    url, as_json=as_json, method=method, data=data, headers=headers, 
-                    output_format=request_output_format
-                )
-                return {"url": url, "success": True, "content": content}
+            async with semaphore:
+                if isinstance(request, str):
+                    # Simple URL string
+                    content = await fetch_url_content(request, as_json=as_json, output_format=output_format)
+                    return {"url": request, "success": True, "content": content}
+                else:
+                    # Request object with additional parameters
+                    url = request.get("url", "")
+                    method = request.get("method", "GET")
+                    data = request.get("data")
+                    headers = request.get("headers")
+                    request_output_format = request.get("output_format", output_format)
+                    
+                    content = await fetch_url_content(
+                        url, as_json=as_json, method=method, data=data, headers=headers, 
+                        output_format=request_output_format
+                    )
+                    return {"url": url, "success": True, "content": content}
         except Exception as e:
             url = request if isinstance(request, str) else request.get("url", "")
             return {"url": url, "success": False, "error": str(e)}
@@ -393,6 +422,12 @@ async def batch_extract_json(url_patterns: list[dict[str, Any]]) -> list[dict[st
     Returns:
         List of dictionaries with extraction results
     """
+    max_batch_size, max_concurrency = _get_batch_limits()
+    if len(url_patterns) > max_batch_size:
+        raise ValueError(f"Batch size ({len(url_patterns)}) exceeds maximum allowed ({max_batch_size})")
+
+    semaphore = asyncio.Semaphore(max_concurrency)
+
     # Group requests by URL and request parameters to minimize HTTP requests
     request_groups = {}
     for i, item in enumerate(url_patterns):
@@ -424,7 +459,8 @@ async def batch_extract_json(url_patterns: list[dict[str, Any]]) -> list[dict[st
         patterns_with_indices = request_info["patterns"]
         
         try:
-            content = await fetch_url_content(url, as_json=True, method=method, data=data, headers=headers)
+            async with semaphore:
+                content = await fetch_url_content(url, as_json=True, method=method, data=data, headers=headers)
             results = []
             
             for index, pattern in patterns_with_indices:
