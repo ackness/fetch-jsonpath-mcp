@@ -3,6 +3,7 @@ import ipaddress
 import json
 import socket
 import urllib.parse
+import zlib
 from typing import Any
 
 import httpcore
@@ -379,6 +380,104 @@ class _SSRFProtectedNetworkBackend(httpcore.AsyncNetworkBackend):
         await self._backend.sleep(seconds)
 
 
+def _make_zlib_decompressor(encoding: str, raw_deflate: bool = False) -> Any:
+    if encoding in {"gzip", "x-gzip"}:
+        return zlib.decompressobj(16 + zlib.MAX_WBITS)
+    return zlib.decompressobj(-zlib.MAX_WBITS if raw_deflate else zlib.MAX_WBITS)
+
+
+async def _read_response_bytes_bounded(response: httpx.Response, max_size: int) -> bytes:
+    """Read response body up to max_size decompressed bytes without unbounded decompression buffers."""
+    if response.is_stream_consumed:
+        content = response.content
+        if len(content) > max_size:
+            raise ValueError(f"Response size ({len(content)} bytes) exceeds maximum allowed ({max_size} bytes)")
+        return content
+
+    raw_encoding = response.headers.get("content-encoding", "").strip().lower()
+    encodings = [enc.strip() for enc in raw_encoding.split(",") if enc.strip()] if raw_encoding else []
+    active_encodings = [enc for enc in encodings if enc != "identity"]
+
+    if not active_encodings:
+        chunks = bytearray()
+        async for chunk in response.aiter_raw():
+            if len(chunks) + len(chunk) > max_size:
+                raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+            chunks.extend(chunk)
+        return bytes(chunks)
+
+    # RFC 9110: Content-Encoding values are applied in order, so decode in reverse order.
+    if all(enc in {"gzip", "x-gzip", "deflate"} for enc in active_encodings):
+        # Cap stacked encoding depth to prevent CPU/memory amplification.
+        if len(active_encodings) > 4:
+            raise ValueError("Too many Content-Encoding layers")
+        stages: list[dict[str, Any]] = [
+            {
+                "enc": enc,
+                "decompressor": _make_zlib_decompressor(enc),
+                "tried_raw_deflate": False,
+                "produced": 0,
+            }
+            for enc in reversed(active_encodings)
+        ]
+
+        def _feed_stage(stage: dict[str, Any], data: bytes) -> bytes:
+            if not data or stage["decompressor"].eof:
+                return b""
+            remaining = max_size - stage["produced"]
+            if remaining < 0:
+                raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+            try:
+                out = stage["decompressor"].decompress(data, remaining + 1)
+            except zlib.error:
+                if stage["enc"] == "deflate" and not stage["tried_raw_deflate"] and stage["produced"] == 0:
+                    stage["tried_raw_deflate"] = True
+                    stage["decompressor"] = _make_zlib_decompressor("deflate", raw_deflate=True)
+                    out = stage["decompressor"].decompress(data, remaining + 1)
+                else:
+                    raise
+            if len(out) > remaining or stage["decompressor"].unconsumed_tail:
+                raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+            stage["produced"] += len(out)
+            return out
+
+        chunks = bytearray()
+        async for raw_chunk in response.aiter_raw():
+            if not raw_chunk:
+                continue
+            data = raw_chunk
+            for stage in stages:
+                data = _feed_stage(stage, data)
+                if not data:
+                    break
+            if data:
+                if len(chunks) + len(data) > max_size:
+                    raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+                chunks.extend(data)
+            if stages[0]["decompressor"].eof:
+                break
+
+        # Flush each stage in order with default small buffer (flush's arg is initial buffer size, not a cap).
+        for idx, stage in enumerate(stages):
+            tail = stage["decompressor"].flush()
+            remaining = max_size - stage["produced"]
+            if len(tail) > remaining:
+                raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+            stage["produced"] += len(tail)
+            data = tail
+            for next_stage in stages[idx + 1 :]:
+                data = _feed_stage(next_stage, data)
+                if not data:
+                    break
+            if data:
+                if len(chunks) + len(data) > max_size:
+                    raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+                chunks.extend(data)
+        return bytes(chunks)
+
+    raise ValueError(f"Unsupported Content-Encoding: {raw_encoding}")
+
+
 async def fetch_url_content(
     url: str, 
     as_json: bool = True, 
@@ -419,6 +518,7 @@ async def fetch_url_content(
             config["headers"].update(headers)
         else:
             config["headers"] = headers
+    follow_redirects = config.pop("follow_redirects", True)
 
     # Validate every request hop (including redirects)
     async def _validate_hop(request: httpx.Request) -> None:
@@ -429,81 +529,74 @@ async def fetch_url_content(
     request_hooks.insert(0, _validate_hop)
     config["event_hooks"] = {**existing_hooks, "request": request_hooks}
 
-    async with httpx.AsyncClient(**config) as client:
+    async with httpx.AsyncClient(**config, follow_redirects=False) as client:
         # Pin DNS resolution at TCP connect time on direct connections to prevent DNS rebinding
         transport = getattr(client, "_transport", None)
         if isinstance(transport, httpx.AsyncHTTPTransport) and isinstance(transport._pool, httpcore.AsyncConnectionPool):
             transport._pool._network_backend = _SSRFProtectedNetworkBackend(transport._pool._network_backend)
         # Handle different HTTP methods
         method = method.upper()
-        
-        if method == "GET":
-            response = await client.get(url)
-        elif method == "POST":
+        request_kwargs: dict[str, Any] = {}
+        if method not in {"GET", "DELETE", "HEAD", "OPTIONS"} and data is not None:
             if isinstance(data, dict):
-                response = await client.post(url, json=data)
+                request_kwargs["json"] = data
             else:
-                response = await client.post(url, content=data)
-        elif method == "PUT":
-            if isinstance(data, dict):
-                response = await client.put(url, json=data)
-            else:
-                response = await client.put(url, content=data)
-        elif method == "DELETE":
-            response = await client.delete(url)
-        elif method == "PATCH":
-            if isinstance(data, dict):
-                response = await client.patch(url, json=data)
-            else:
-                response = await client.patch(url, content=data)
-        elif method == "HEAD":
-            response = await client.head(url)
-        elif method == "OPTIONS":
-            response = await client.options(url)
-        else:
-            # For any other method, use the generic request method
-            if isinstance(data, dict):
-                response = await client.request(method, url, json=data)
-            else:
-                response = await client.request(method, url, content=data)
-        
-        response.raise_for_status()
-        
-        # Check response size
-        content_length = len(response.content)
-        if content_length > max_size:
-            raise ValueError(f"Response size ({content_length} bytes) exceeds maximum allowed ({max_size} bytes)")
-        
-        if as_json:
-            # For JSON responses, use response.text directly (no compression expected)
-            content_to_parse = response.text
-            if not content_to_parse:
-                # If response.text is empty, try decoding content directly
-                try:
-                    content_to_parse = response.content.decode('utf-8')
-                except UnicodeDecodeError:
-                    content_to_parse = ""
-            
-            if content_to_parse:
-                try:
-                    json.loads(content_to_parse)
-                    return content_to_parse
-                except json.JSONDecodeError:
-                    # If text parsing fails, try content decoding as fallback
-                    if content_to_parse == response.text:
+                request_kwargs["content"] = data
+
+        request = client.build_request(method, url, **request_kwargs)
+        redirects = 0
+        while True:
+            response = await client.send(request, stream=True, follow_redirects=False)
+            try:
+                if follow_redirects and response.has_redirect_location:
+                    if redirects >= client.max_redirects:
+                        raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
+                    request = client._build_redirect_request(request, response)
+                    redirects += 1
+                    continue
+
+                response.raise_for_status()
+
+                # Reject oversized uncompressed non-HEAD responses early if Content-Length is declared
+                if request.method != "HEAD" and not response.headers.get("content-encoding"):
+                    content_length_header = response.headers.get("content-length")
+                    if content_length_header is not None:
                         try:
-                            fallback_content = response.content.decode('utf-8')
-                            json.loads(fallback_content)
-                            return fallback_content
-                        except (json.JSONDecodeError, UnicodeDecodeError):
-                            pass
-                    raise json.JSONDecodeError("Response is not valid JSON", content_to_parse, 0)
-            else:
-                # Empty response
-                return ""
+                            declared_size = int(content_length_header)
+                        except ValueError:
+                            declared_size = None
+                        if declared_size is not None and declared_size > max_size:
+                            raise ValueError(f"Response size ({declared_size} bytes) exceeds maximum allowed ({max_size} bytes)")
+
+                raw_bytes = await _read_response_bytes_bounded(response, max_size)
+                encoding = response.encoding or "utf-8"
+                break
+            finally:
+                await response.aclose()
+
+        if not raw_bytes:
+            return "" if as_json else extract_text_content("", output_format)
+
+        try:
+            text_content = raw_bytes.decode(encoding, errors="replace")
+        except LookupError:
+            text_content = raw_bytes.decode("utf-8", errors="replace")
+
+        if as_json:
+            try:
+                json.loads(text_content)
+                return text_content
+            except json.JSONDecodeError:
+                if encoding.lower() != "utf-8":
+                    try:
+                        fallback_content = raw_bytes.decode("utf-8")
+                        json.loads(fallback_content)
+                        return fallback_content
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        pass
+                raise json.JSONDecodeError("Response is not valid JSON", text_content, 0)
         else:
-            # For text content, apply format conversion
-            return extract_text_content(response.text, output_format)
+            return extract_text_content(text_content, output_format)
 
 
 async def batch_fetch_urls(requests: list[str | dict[str, Any]], as_json: bool = True, output_format: str = "markdown") -> list[dict[str, Any]]:

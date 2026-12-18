@@ -1,6 +1,8 @@
 import asyncio
+import gzip
 import json
 import socket
+import zlib
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -42,15 +44,17 @@ async def test_get_http_client_config():
 @pytest.mark.asyncio
 async def test_fetch_url_content_json():
     """Test fetching JSON content with validation"""
-    mock_response = AsyncMock()
-    mock_response.text = '{"valid": "json"}'
-    mock_response.raise_for_status = AsyncMock()
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text='{"valid": "json"}'))
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
 
     with (
-        patch('jsonrpc_mcp.utils._async_resolve_and_validate_host', return_value=['93.184.216.34']),
-        patch('httpx.AsyncClient') as mock_client,
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=client_factory),
     ):
-        mock_client.return_value.__aenter__.return_value.get.return_value = mock_response
         result = await fetch_url_content("http://example.com", as_json=True)
         assert result == '{"valid": "json"}'
 
@@ -58,18 +62,309 @@ async def test_fetch_url_content_json():
 @pytest.mark.asyncio
 async def test_fetch_url_content_invalid_json():
     """Test fetching invalid JSON content raises error"""
-    mock_response = AsyncMock()
-    mock_response.text = 'not valid json'
-    mock_response.raise_for_status = AsyncMock()
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text="not valid json"))
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
 
     with (
-        patch('jsonrpc_mcp.utils._async_resolve_and_validate_host', return_value=['93.184.216.34']),
-        patch('httpx.AsyncClient') as mock_client,
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=client_factory),
     ):
-        mock_client.return_value.__aenter__.return_value.get.return_value = mock_response
-
-        with pytest.raises(Exception):
+        with pytest.raises(json.JSONDecodeError):
             await fetch_url_content("http://example.com", as_json=True)
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_rejects_oversized_content_length_without_reading_body():
+    """Test that oversized Content-Length is rejected before consuming the response stream."""
+    chunks_yielded = 0
+
+    class CountingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_yielded
+            chunks_yielded += 1
+            yield b"x" * 100
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Length": "999999"},
+            stream=CountingStream(),
+        )
+    )
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        with pytest.raises(ValueError, match="exceeds maximum allowed"):
+            await fetch_url_content("http://example.com", as_json=False)
+
+    assert chunks_yielded == 0
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_aborts_oversized_stream_early():
+    """Test that chunked streams exceeding max_size abort before reading the full body."""
+    chunks_yielded = 0
+
+    class LargeStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_yielded
+            for _ in range(100):
+                chunks_yielded += 1
+                yield b"a" * 30
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=LargeStream()))
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        with pytest.raises(ValueError, match="exceeds maximum allowed"):
+            await fetch_url_content("http://example.com", as_json=False)
+
+    assert chunks_yielded < 10
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_blocks_decompression_bomb():
+    """Test that decompressed response size is enforced without allocating full expanded output."""
+    compressed = gzip.compress(b"A" * 1_000_000)
+
+    class ChunkedBytes(httpx.AsyncByteStream):
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        async def __aiter__(self):
+            yield self._payload
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=ChunkedBytes(compressed),
+        )
+    )
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        with pytest.raises(ValueError, match="exceeds maximum allowed"):
+            await fetch_url_content("http://example.com", as_json=False)
+
+    deflate_bomb = zlib.compress(b"B" * 1_000_000)
+    deflate_transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Encoding": "deflate"},
+            stream=ChunkedBytes(deflate_bomb),
+        )
+    )
+
+    def deflate_factory(**kwargs):
+        kwargs["transport"] = deflate_transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=deflate_factory),
+    ):
+        with pytest.raises(ValueError, match="exceeds maximum allowed"):
+            await fetch_url_content("http://example.com", as_json=False)
+
+    stacked_bomb = gzip.compress(gzip.compress(b"C" * 1_000_000))
+    stacked_transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip, gzip"},
+            stream=ChunkedBytes(stacked_bomb),
+        )
+    )
+
+    def stacked_factory(**kwargs):
+        kwargs["transport"] = stacked_transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=stacked_factory),
+    ):
+        with pytest.raises(ValueError, match="exceeds maximum allowed"):
+            await fetch_url_content("http://example.com", as_json=False)
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_stops_reading_trailing_bytes_after_gzip_eof():
+    """Test that trailing bytes after gzip EOF are not buffered in zlib.unused_data."""
+    chunks_read = 0
+    valid_gzip = gzip.compress(b'{"ok": true}')
+
+    class TrailingGarbageStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_read
+            chunks_read += 1
+            yield valid_gzip
+            for _ in range(50):
+                chunks_read += 1
+                yield b"Z" * 10_000
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Encoding": "x-gzip"},
+            stream=TrailingGarbageStream(),
+        )
+    )
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        result = await fetch_url_content("http://example.com", as_json=True)
+        assert result == '{"ok": true}'
+
+    assert chunks_read == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_allows_head_with_large_content_length():
+    """Test that HEAD responses advertising a large GET Content-Length are not falsely rejected."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, headers={"Content-Length": "999999"}, content=b"")
+    )
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        result = await fetch_url_content("http://example.com", as_json=False, method="HEAD")
+        assert result == ""
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_allows_compressed_response_whose_decoded_body_fits():
+    """Test that compressed responses are checked by decoded size, not encoded Content-Length."""
+    raw = b'{"ok": true}'
+    compressed = gzip.compress(raw)
+    assert len(compressed) > len(raw)
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip", "Content-Length": str(len(compressed))},
+            content=compressed,
+        )
+    )
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": str(len(raw))}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        result = await fetch_url_content("http://example.com", as_json=True)
+        assert result == '{"ok": true}'
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_preserves_valid_non_utf8_text_with_invalid_byte():
+    """Test that a malformed byte in a non-UTF-8 response does not garble valid characters."""
+    # GBK for "你好" is b"\xc4\xe3\xba\xc3"; append an invalid trailing lead byte b"\xff"
+    body = "你好".encode("gbk") + b"\xff"
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Type": "text/plain; charset=gbk"},
+            content=body,
+        )
+    )
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        result = await fetch_url_content("http://example.com", as_json=False, output_format="raw_html")
+        assert result.startswith("你好")
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_does_not_buffer_redirect_body():
+    """Test that intermediate redirect response bodies are closed without reading into memory."""
+    redirect_chunks_read = 0
+
+    class HugeRedirectBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal redirect_chunks_read
+            redirect_chunks_read += 1
+            yield b"x" * 10_000
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/redirect":
+            return httpx.Response(302, headers={"Location": "http://example.com/final"}, stream=HugeRedirectBody())
+        return httpx.Response(200, text='{"ok": true}')
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        result = await fetch_url_content("http://example.com/redirect", as_json=True)
+        assert result == '{"ok": true}'
+
+    assert redirect_chunks_read == 0
 
 
 @pytest.mark.asyncio
