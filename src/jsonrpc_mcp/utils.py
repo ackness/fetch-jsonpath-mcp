@@ -1,5 +1,6 @@
 import asyncio
 import json
+import zlib
 from typing import Any
 
 import httpx
@@ -229,6 +230,61 @@ def validate_url(url: str) -> None:
             raise ValueError("Access to private networks is not allowed")
 
 
+async def _read_response_bytes_bounded(response: httpx.Response, max_size: int) -> bytes:
+    """Read response body up to max_size decompressed bytes without unbounded decompression buffers."""
+    if response.is_stream_consumed:
+        content = response.content
+        if len(content) > max_size:
+            raise ValueError(f"Response size ({len(content)} bytes) exceeds maximum allowed ({max_size} bytes)")
+        return content
+
+    raw_encoding = response.headers.get("content-encoding", "").strip().lower()
+    encodings = [enc.strip() for enc in raw_encoding.split(",") if enc.strip()] if raw_encoding else []
+
+    if not encodings or encodings == ["identity"]:
+        chunks = bytearray()
+        async for chunk in response.aiter_raw():
+            if len(chunks) + len(chunk) > max_size:
+                raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+            chunks.extend(chunk)
+        return bytes(chunks)
+
+    if len(encodings) == 1 and encodings[0] in {"gzip", "x-gzip", "deflate"}:
+        enc = encodings[0]
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS if enc in {"gzip", "x-gzip"} else zlib.MAX_WBITS)
+        tried_raw_deflate = False
+        chunks = bytearray()
+        async for raw_chunk in response.aiter_raw():
+            if not raw_chunk:
+                continue
+            remaining = max_size - len(chunks)
+            try:
+                out = decompressor.decompress(raw_chunk, remaining + 1)
+            except zlib.error:
+                if enc == "deflate" and not tried_raw_deflate and not chunks:
+                    tried_raw_deflate = True
+                    decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                    out = decompressor.decompress(raw_chunk, remaining + 1)
+                else:
+                    raise
+            if len(out) > remaining or decompressor.unconsumed_tail:
+                raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+            chunks.extend(out)
+        remaining = max_size - len(chunks)
+        tail = decompressor.flush(remaining + 1)
+        if len(tail) > remaining:
+            raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+        chunks.extend(tail)
+        return bytes(chunks)
+
+    chunks = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(chunks) + len(chunk) > max_size:
+            raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
 async def fetch_url_content(
     url: str, 
     as_json: bool = True, 
@@ -305,13 +361,7 @@ async def fetch_url_content(
                         if declared_size is not None and declared_size > max_size:
                             raise ValueError(f"Response size ({declared_size} bytes) exceeds maximum allowed ({max_size} bytes)")
 
-                # Stream decompressed bytes with incremental size cap (protects against chunked streams & zip bombs)
-                chunks = bytearray()
-                async for chunk in response.aiter_bytes():
-                    if len(chunks) + len(chunk) > max_size:
-                        raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
-                    chunks.extend(chunk)
-                raw_bytes = bytes(chunks)
+                raw_bytes = await _read_response_bytes_bounded(response, max_size)
                 encoding = response.encoding or "utf-8"
                 break
             finally:

@@ -1,5 +1,6 @@
 import gzip
 import json
+import zlib
 from unittest.mock import patch
 
 import httpx
@@ -126,15 +127,21 @@ async def test_fetch_url_content_aborts_oversized_stream_early():
 
 @pytest.mark.asyncio
 async def test_fetch_url_content_blocks_decompression_bomb():
-    """Test that decompressed response size is enforced against max_size."""
-    compressed = gzip.compress(b"A" * 5000)
-    assert len(compressed) < 100
+    """Test that decompressed response size is enforced without allocating full expanded output."""
+    compressed = gzip.compress(b"A" * 1_000_000)
+
+    class ChunkedBytes(httpx.AsyncByteStream):
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        async def __aiter__(self):
+            yield self._payload
 
     transport = httpx.MockTransport(
         lambda request: httpx.Response(
             200,
             headers={"Content-Encoding": "gzip"},
-            content=compressed,
+            stream=ChunkedBytes(compressed),
         )
     )
     real_async_client = httpx.AsyncClient
@@ -146,6 +153,26 @@ async def test_fetch_url_content_blocks_decompression_bomb():
     with (
         patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
         patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        with pytest.raises(ValueError, match="exceeds maximum allowed"):
+            await fetch_url_content("http://example.com", as_json=False)
+
+    deflate_bomb = zlib.compress(b"B" * 1_000_000)
+    deflate_transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Encoding": "deflate"},
+            stream=ChunkedBytes(deflate_bomb),
+        )
+    )
+
+    def deflate_factory(**kwargs):
+        kwargs["transport"] = deflate_transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("httpx.AsyncClient", side_effect=deflate_factory),
     ):
         with pytest.raises(ValueError, match="exceeds maximum allowed"):
             await fetch_url_content("http://example.com", as_json=False)
