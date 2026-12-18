@@ -305,7 +305,11 @@ def validate_url(url: str) -> None:
     _validate_addr_infos(hostname, addr_infos)
 
 
-async def _async_resolve_and_validate_host(hostname: str, port: int) -> list[str]:
+async def _async_resolve_and_validate_host(
+    hostname: str,
+    port: int,
+    timeout: float | None = None,
+) -> list[str]:
     """Asynchronously resolve hostname and validate every resulting IP address."""
     normalized = hostname.rstrip(".").lower()
     if normalized == "localhost" or normalized.endswith(".localhost"):
@@ -317,17 +321,20 @@ async def _async_resolve_and_validate_host(hostname: str, port: int) -> list[str
 
     loop = asyncio.get_running_loop()
     try:
-        addr_infos = await loop.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        coro = loop.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        addr_infos = await asyncio.wait_for(coro, timeout=timeout) if timeout is not None else await coro
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        raise httpx.ConnectTimeout(f"Timed out resolving hostname '{hostname}'") from exc
     except OSError as exc:
         raise ValueError(f"Failed to resolve hostname '{hostname}': {exc}") from exc
 
     return _validate_addr_infos(hostname, addr_infos)
 
 
-async def _async_validate_url(url: str) -> list[str]:
+async def _async_validate_url(url: str, timeout: float | None = None) -> list[str]:
     """Asynchronously validate a URL and all IP addresses its hostname resolves to."""
     hostname, port = _parse_and_check_url(url)
-    return await _async_resolve_and_validate_host(hostname, port)
+    return await _async_resolve_and_validate_host(hostname, port, timeout=timeout)
 
 
 class _SSRFProtectedNetworkBackend(httpcore.AsyncNetworkBackend):
@@ -344,7 +351,7 @@ class _SSRFProtectedNetworkBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Any = None,
     ) -> httpcore.AsyncNetworkStream:
-        resolved_ips = await _async_resolve_and_validate_host(host, port)
+        resolved_ips = await _async_resolve_and_validate_host(host, port, timeout=timeout)
         last_exc: Exception | None = None
         for ip in resolved_ips:
             try:
@@ -370,11 +377,6 @@ class _SSRFProtectedNetworkBackend(httpcore.AsyncNetworkBackend):
 
     async def sleep(self, seconds: float) -> None:
         await self._backend.sleep(seconds)
-
-
-async def _validate_request_hook(request: httpx.Request) -> None:
-    """Validate every outgoing HTTP request, including redirect hops."""
-    await _async_validate_url(str(request.url))
 
 
 async def fetch_url_content(
@@ -404,11 +406,12 @@ async def fetch_url_content(
         json.JSONDecodeError: If as_json=True and content is not valid JSON
         ValueError: If URL is invalid or unsafe
     """
-    # Validate initial URL before creating HTTP client
-    await _async_validate_url(url)
-
     config = await get_http_client_config()
     max_size = config.pop("max_size", 10 * 1024 * 1024)  # Remove from client config
+    timeout = config.get("timeout")
+
+    # Validate initial URL before creating HTTP client
+    await _async_validate_url(url, timeout=timeout)
 
     # Merge additional headers with config headers (user headers override defaults)
     if headers:
@@ -418,9 +421,12 @@ async def fetch_url_content(
             config["headers"] = headers
 
     # Validate every request hop (including redirects)
+    async def _validate_hop(request: httpx.Request) -> None:
+        await _async_validate_url(str(request.url), timeout=timeout)
+
     existing_hooks = config.get("event_hooks") or {}
     request_hooks = list(existing_hooks.get("request", []))
-    request_hooks.insert(0, _validate_request_hook)
+    request_hooks.insert(0, _validate_hop)
     config["event_hooks"] = {**existing_hooks, "request": request_hooks}
 
     async with httpx.AsyncClient(**config) as client:

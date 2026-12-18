@@ -507,3 +507,19 @@ async def test_ssrf_network_backend_pins_resolved_ip_and_blocks_rebinding():
 
     with pytest.raises(ValueError, match="Unix domain sockets"):
         await backend.connect_unix_socket("/var/run/docker.sock")
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_dns_respects_timeout():
+    """Test that slow DNS lookups honor the configured request timeout."""
+    async def slow_getaddrinfo(host, port, *args, **kwargs):
+        await asyncio.sleep(5)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    loop = asyncio.get_running_loop()
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_TIMEOUT": "0.05"}),
+        patch.object(loop, "getaddrinfo", side_effect=slow_getaddrinfo),
+    ):
+        with pytest.raises(httpx.ConnectTimeout):
+            await fetch_url_content("http://slow-dns.example.test/", as_json=True)
