@@ -225,3 +225,34 @@ def test_cli_oversized_batch_returns_usage_exit_code(capsys):
     assert err_payload["ok"] is False
     assert err_payload["error"]["type"] == "validation_error"
     assert "hint" in err_payload["error"]
+
+
+def test_cli_sanitizes_ansi_escapes_on_tty_only():
+    from jsonrpc_mcp.cli.output import render_text_result
+
+    class FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    tty_out = FakeTTY()
+    render_text_result(
+        url="https://example.com",
+        output_format="raw_html",
+        content="ok \x1b[31mspoofed\x1b[0m \x1b]0;title\x07text",
+        as_json=False,
+        compact=False,
+        stdout=tty_out,
+    )
+    assert "\x1b" not in tty_out.getvalue()
+    assert "ok spoofed text" in tty_out.getvalue()
+
+    pipe_out = io.StringIO()
+    render_text_result(
+        url="https://example.com",
+        output_format="raw_html",
+        content="raw \x1b[31mkept\x1b[0m",
+        as_json=False,
+        compact=False,
+        stdout=pipe_out,
+    )
+    assert "\x1b[31m" in pipe_out.getvalue()

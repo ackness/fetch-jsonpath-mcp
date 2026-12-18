@@ -4,10 +4,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from typing import Any, TextIO
 
 from .errors import CliError
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _sanitize_for_tty(text: str, stream: TextIO) -> str:
+    """Strip ANSI escape sequences and control characters when writing to an interactive TTY."""
+    if not bool(getattr(stream, "isatty", lambda: False)()):
+        return text
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    return _CONTROL_CHARS_RE.sub("", cleaned)
 
 
 def _supports_color(stream: TextIO, no_color: bool) -> bool:
@@ -82,8 +94,9 @@ def render_text_result(
         out.write(_dump_json(envelope, compact=compact) + "\n")
         return
 
-    out.write(content)
-    if content and not content.endswith("\n"):
+    rendered = _sanitize_for_tty(content, out)
+    out.write(rendered)
+    if rendered and not rendered.endswith("\n"):
         out.write("\n")
 
 
@@ -136,14 +149,16 @@ def render_batch_results(
             out.write(f"{badge} {url}\n")
             content = item.get("content")
             if isinstance(content, str):
-                out.write(content)
-                if content and not content.endswith("\n"):
+                rendered = _sanitize_for_tty(content, out)
+                out.write(rendered)
+                if rendered and not rendered.endswith("\n"):
                     out.write("\n")
             else:
-                out.write(_dump_json(content, compact=compact) + "\n")
+                out.write(_sanitize_for_tty(_dump_json(content, compact=compact), out) + "\n")
         else:
             badge = _style("[ERR]", "31", color)
-            out.write(f"{badge} {url}: {item.get('error', 'unknown error')}\n")
+            err_msg = _sanitize_for_tty(str(item.get("error", "unknown error")), out)
+            out.write(f"{badge} {url}: {err_msg}\n")
 
 
 def render_error(
