@@ -206,6 +206,8 @@ async def get_http_client_config() -> dict[str, Any]:
 def _check_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
     """Raise ValueError if the IP address is not a globally routable unicast address."""
     if isinstance(ip, ipaddress.IPv6Address):
+        if ip.is_site_local:
+            raise ValueError(f"Access to site-local address '{ip}' is not allowed")
         if ip.ipv4_mapped is not None:
             _check_ip_allowed(ip.ipv4_mapped)
         if ip.sixtofour is not None:

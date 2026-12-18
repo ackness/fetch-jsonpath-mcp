@@ -308,6 +308,7 @@ async def test_extract_json_fallback_to_basic_parser():
         "http://169.254.169.254/latest/meta-data/",
         "http://[::ffff:169.254.169.254]/latest/meta-data/",
         "http://[fe80::1]/",
+        "http://[fec0::1]/",
         "http://10.0.0.1/",
         "http://172.16.0.1/",
         "http://172.31.255.254/",
