@@ -223,6 +223,39 @@ async def test_fetch_url_content_preserves_valid_non_utf8_text_with_invalid_byte
 
 
 @pytest.mark.asyncio
+async def test_fetch_url_content_does_not_buffer_redirect_body():
+    """Test that intermediate redirect response bodies are closed without reading into memory."""
+    redirect_chunks_read = 0
+
+    class HugeRedirectBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal redirect_chunks_read
+            redirect_chunks_read += 1
+            yield b"x" * 10_000
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/redirect":
+            return httpx.Response(302, headers={"Location": "http://example.com/final"}, stream=HugeRedirectBody())
+        return httpx.Response(200, text='{"ok": true}')
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        result = await fetch_url_content("http://example.com/redirect", as_json=True)
+        assert result == '{"ok": true}'
+
+    assert redirect_chunks_read == 0
+
+
+@pytest.mark.asyncio
 async def test_batch_fetch_urls_mixed_results():
     """Test batch fetching with some failures"""
     

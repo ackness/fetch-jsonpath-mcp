@@ -269,7 +269,9 @@ async def fetch_url_content(
         else:
             config["headers"] = headers
     
-    async with httpx.AsyncClient(**config) as client:
+    follow_redirects = config.pop("follow_redirects", True)
+
+    async with httpx.AsyncClient(**config, follow_redirects=False) as client:
         method = method.upper()
         request_kwargs: dict[str, Any] = {}
         if method not in {"GET", "DELETE", "HEAD", "OPTIONS"} and data is not None:
@@ -278,28 +280,42 @@ async def fetch_url_content(
             else:
                 request_kwargs["content"] = data
 
-        async with client.stream(method, url, **request_kwargs) as response:
-            response.raise_for_status()
+        request = client.build_request(method, url, **request_kwargs)
+        redirects = 0
+        while True:
+            response = await client.send(request, stream=True, follow_redirects=False)
+            try:
+                if follow_redirects and response.has_redirect_location:
+                    if redirects >= client.max_redirects:
+                        raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
+                    request = client._build_redirect_request(request, response)
+                    redirects += 1
+                    continue
 
-            # Reject oversized uncompressed non-HEAD responses early if Content-Length is declared
-            if method != "HEAD" and not response.headers.get("content-encoding"):
-                content_length_header = response.headers.get("content-length")
-                if content_length_header is not None:
-                    try:
-                        declared_size = int(content_length_header)
-                    except ValueError:
-                        declared_size = None
-                    if declared_size is not None and declared_size > max_size:
-                        raise ValueError(f"Response size ({declared_size} bytes) exceeds maximum allowed ({max_size} bytes)")
+                response.raise_for_status()
 
-            # Stream decompressed bytes with incremental size cap (protects against chunked streams & zip bombs)
-            chunks = bytearray()
-            async for chunk in response.aiter_bytes():
-                if len(chunks) + len(chunk) > max_size:
-                    raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
-                chunks.extend(chunk)
-            raw_bytes = bytes(chunks)
-            encoding = response.encoding or "utf-8"
+                # Reject oversized uncompressed non-HEAD responses early if Content-Length is declared
+                if request.method != "HEAD" and not response.headers.get("content-encoding"):
+                    content_length_header = response.headers.get("content-length")
+                    if content_length_header is not None:
+                        try:
+                            declared_size = int(content_length_header)
+                        except ValueError:
+                            declared_size = None
+                        if declared_size is not None and declared_size > max_size:
+                            raise ValueError(f"Response size ({declared_size} bytes) exceeds maximum allowed ({max_size} bytes)")
+
+                # Stream decompressed bytes with incremental size cap (protects against chunked streams & zip bombs)
+                chunks = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(chunks) + len(chunk) > max_size:
+                        raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+                    chunks.extend(chunk)
+                raw_bytes = bytes(chunks)
+                encoding = response.encoding or "utf-8"
+                break
+            finally:
+                await response.aclose()
 
         if not raw_bytes:
             return "" if as_json else extract_text_content("", output_format)
