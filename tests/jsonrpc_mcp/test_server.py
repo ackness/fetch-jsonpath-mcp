@@ -32,8 +32,11 @@ async def test_fetch_url_content_text():
     mock_response = AsyncMock()
     mock_response.text = "Hello, World!"
     mock_response.raise_for_status = AsyncMock()
-    
-    with patch('httpx.AsyncClient') as mock_client:
+
+    with (
+        patch('jsonrpc_mcp.utils._async_resolve_and_validate_host', return_value=['93.184.216.34']),
+        patch('httpx.AsyncClient') as mock_client,
+    ):
         mock_client.return_value.__aenter__.return_value.get.return_value = mock_response
         result = await fetch_url_content("http://example.com", as_json=False)
         assert result == "Hello, World!"
@@ -48,13 +51,16 @@ async def test_batch_fetch_urls():
     mock_response2 = AsyncMock()
     mock_response2.text = "Content 2"
     mock_response2.raise_for_status = AsyncMock()
-    
-    with patch('httpx.AsyncClient') as mock_client:
+
+    with (
+        patch('jsonrpc_mcp.utils._async_resolve_and_validate_host', return_value=['93.184.216.34']),
+        patch('httpx.AsyncClient') as mock_client,
+    ):
         mock_get = mock_client.return_value.__aenter__.return_value.get
         mock_get.side_effect = [mock_response1, mock_response2]
-        
+
         result = await batch_fetch_urls(["http://example1.com", "http://example2.com"], as_json=False)
-        
+
         assert len(result) == 2
         assert result[0]["url"] == "http://example1.com"
         assert result[0]["success"]

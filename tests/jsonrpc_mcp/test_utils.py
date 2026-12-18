@@ -1,9 +1,19 @@
+import asyncio
 import json
+import socket
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
-from jsonrpc_mcp.utils import batch_extract_json, batch_fetch_urls, fetch_url_content, get_http_client_config
+from jsonrpc_mcp.utils import (
+    _SSRFProtectedNetworkBackend,
+    batch_extract_json,
+    batch_fetch_urls,
+    fetch_url_content,
+    get_http_client_config,
+    validate_url,
+)
 
 
 @pytest.mark.asyncio
@@ -35,8 +45,11 @@ async def test_fetch_url_content_json():
     mock_response = AsyncMock()
     mock_response.text = '{"valid": "json"}'
     mock_response.raise_for_status = AsyncMock()
-    
-    with patch('httpx.AsyncClient') as mock_client:
+
+    with (
+        patch('jsonrpc_mcp.utils._async_resolve_and_validate_host', return_value=['93.184.216.34']),
+        patch('httpx.AsyncClient') as mock_client,
+    ):
         mock_client.return_value.__aenter__.return_value.get.return_value = mock_response
         result = await fetch_url_content("http://example.com", as_json=True)
         assert result == '{"valid": "json"}'
@@ -48,10 +61,13 @@ async def test_fetch_url_content_invalid_json():
     mock_response = AsyncMock()
     mock_response.text = 'not valid json'
     mock_response.raise_for_status = AsyncMock()
-    
-    with patch('httpx.AsyncClient') as mock_client:
+
+    with (
+        patch('jsonrpc_mcp.utils._async_resolve_and_validate_host', return_value=['93.184.216.34']),
+        patch('httpx.AsyncClient') as mock_client,
+    ):
         mock_client.return_value.__aenter__.return_value.get.return_value = mock_response
-        
+
         with pytest.raises(Exception):
             await fetch_url_content("http://example.com", as_json=True)
 
@@ -266,3 +282,224 @@ async def test_extract_json_fallback_to_basic_parser():
     
     result = extract_json(test_data, "$.array[*]")
     assert result == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize(
+    "blocked_url",
+    [
+        "",
+        "ftp://example.com/resource",
+        "file:///etc/passwd",
+        "http://:8080/",
+        "http://example.com:99999/",
+        "http://localhost:18180/",
+        "http://localhost.:18180/",
+        "http://sub.localhost:18180/",
+        "http://127.0.0.1:18180/",
+        "http://127.1:18180/",
+        "http://127.0.0.2:18180/",
+        "http://0:18180/",
+        "http://0.0.0.0:18180/",
+        "http://0x7f000001:18180/",
+        "http://2130706433:18180/",
+        "http://[::1]:18180/",
+        "http://[::]:18180/",
+        "http://[::ffff:127.0.0.1]:18180/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://[fe80::1]/",
+        "http://10.0.0.1/",
+        "http://172.16.0.1/",
+        "http://172.31.255.254/",
+        "http://192.168.1.1/",
+        "http://100.64.0.1/",
+        "http://[fc00::1]/",
+        "http://[fd12:3456::1]/",
+        "http://224.0.0.1/",
+        "http://[ff02::1]/",
+        "http://240.0.0.1/",
+    ],
+)
+def test_validate_url_blocks_unsafe_targets(blocked_url: str):
+    """Test that loopback, shorthand IPs, cloud metadata, private, and non-global URLs are blocked."""
+    with pytest.raises(ValueError):
+        validate_url(blocked_url)
+
+
+@pytest.mark.parametrize(
+    "allowed_url",
+    [
+        "https://93.184.216.34/",
+        "https://[2606:2800:220:1:248:1893:25c8:1946]/",
+    ],
+)
+def test_validate_url_allows_public_ip_literals(allowed_url: str):
+    """Test that public IP literals pass validation."""
+    validate_url(allowed_url)
+
+
+def test_validate_url_blocks_domain_resolving_to_internal_ip():
+    """Test that hostnames resolving to internal or mixed internal/public IPs are blocked."""
+    fake_internal = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))]
+    with patch("socket.getaddrinfo", return_value=fake_internal):
+        with pytest.raises(ValueError, match="loopback"):
+            validate_url("http://internal.example.test/")
+
+    fake_metadata = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))]
+    with patch("socket.getaddrinfo", return_value=fake_metadata):
+        with pytest.raises(ValueError, match="link-local"):
+            validate_url("http://metadata.example.test/")
+
+    fake_mixed = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.2", 80)),
+    ]
+    with patch("socket.getaddrinfo", return_value=fake_mixed):
+        with pytest.raises(ValueError, match="loopback"):
+            validate_url("http://mixed.example.test/")
+
+    with patch("socket.getaddrinfo", side_effect=socket.gaierror("name not known")):
+        with pytest.raises(ValueError, match="Failed to resolve"):
+            validate_url("http://nonexistent.invalid/")
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_blocks_loopback_canary_server():
+    """End-to-end check against a real loopback HTTP server with shorthand and alternate loopback hosts."""
+    received_requests = 0
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal received_requests
+        received_requests += 1
+        await reader.read(1024)
+        body = b'{"canary": "secret"}'
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+            + body
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        for host in ("localhost", "127.0.0.1", "127.1", "127.0.0.2", "0"):
+            with pytest.raises(ValueError):
+                await fetch_url_content(f"http://{host}:{port}/", as_json=True)
+        assert received_requests == 0
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redirect_target",
+    [
+        "http://127.0.0.1:18180/canary",
+        "http://127.1:18180/canary",
+        "http://127.0.0.2:18180/canary",
+        "http://0:18180/canary",
+        "http://169.254.169.254/latest/meta-data/",
+        "file:///etc/passwd",
+    ],
+)
+async def test_fetch_url_content_blocks_redirect_to_internal_target(redirect_target: str):
+    """Test that redirects from a public URL to an internal/unsafe URL are blocked before connecting."""
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if request.url.host == "public.example.test":
+            return httpx.Response(302, headers={"Location": redirect_target})
+        return httpx.Response(200, text='{"canary": "leaked"}')
+
+    mock_transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = mock_transport
+        return real_async_client(**kwargs)
+
+    async def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "public.example.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return socket.getaddrinfo(host, port, *args, **kwargs)
+
+    loop = asyncio.get_running_loop()
+    with (
+        patch.object(loop, "getaddrinfo", side_effect=fake_getaddrinfo),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        with pytest.raises(ValueError):
+            await fetch_url_content("http://public.example.test/start", as_json=True)
+
+    assert seen_urls == ["http://public.example.test/start"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_allows_redirect_to_public_target():
+    """Test that redirects between public URLs continue to work."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"Location": "http://public2.example.test/final"})
+        return httpx.Response(200, text='{"ok": true}')
+
+    mock_transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs["transport"] = mock_transport
+        return real_async_client(**kwargs)
+
+    async def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    loop = asyncio.get_running_loop()
+    with (
+        patch.object(loop, "getaddrinfo", side_effect=fake_getaddrinfo),
+        patch("httpx.AsyncClient", side_effect=client_factory),
+    ):
+        result = await fetch_url_content("http://public1.example.test/start", as_json=True)
+
+    assert result == '{"ok": true}'
+
+
+@pytest.mark.asyncio
+async def test_ssrf_network_backend_pins_resolved_ip_and_blocks_rebinding():
+    """Test that _SSRFProtectedNetworkBackend pins connections to validated IPs and blocks rebinding."""
+    inner_backend = AsyncMock()
+    inner_backend.connect_tcp.return_value = "stream"
+    backend = _SSRFProtectedNetworkBackend(inner_backend)
+
+    # First call resolves to a public IP -> inner backend receives the IP literal, not the hostname
+    with patch(
+        "jsonrpc_mcp.utils._async_resolve_and_validate_host",
+        return_value=["93.184.216.34"],
+    ):
+        stream = await backend.connect_tcp("rebind.example.test", 443)
+        assert stream == "stream"
+        inner_backend.connect_tcp.assert_awaited_once_with(
+            host="93.184.216.34",
+            port=443,
+            timeout=None,
+            local_address=None,
+            socket_options=None,
+        )
+
+    inner_backend.connect_tcp.reset_mock()
+
+    # Simulated DNS rebinding to loopback -> blocked before connecting
+    async def rebind_to_loopback(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    loop = asyncio.get_running_loop()
+    with patch.object(loop, "getaddrinfo", side_effect=rebind_to_loopback):
+        with pytest.raises(ValueError, match="loopback"):
+            await backend.connect_tcp("rebind.example.test", 80)
+        inner_backend.connect_tcp.assert_not_awaited()
+
+    with pytest.raises(ValueError, match="Unix domain sockets"):
+        await backend.connect_unix_socket("/var/run/docker.sock")
