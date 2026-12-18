@@ -1,0 +1,227 @@
+"""Unit tests for the fetch-jsonpath CLI."""
+
+from __future__ import annotations
+
+import io
+import json
+from unittest.mock import patch
+
+import httpx
+
+from jsonrpc_mcp.cli.app import run_cli
+from jsonrpc_mcp.cli.errors import ExitCode
+
+
+def _mock_client_factory(transport: httpx.MockTransport):
+    real_async_client = httpx.AsyncClient
+
+    def factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    return factory
+
+
+def test_cli_no_args_prints_help_and_exits_usage(capsys):
+    code = run_cli([])
+    captured = capsys.readouterr()
+    assert code == ExitCode.USAGE
+    assert "usage: fetch-jsonpath" in captured.err
+    assert "Exit codes:" in captured.err
+    assert captured.out == ""
+
+
+def test_cli_version(capsys):
+    code = run_cli(["--version"])
+    captured = capsys.readouterr()
+    assert code == ExitCode.OK
+    assert captured.out.startswith("fetch-jsonpath ")
+
+
+def test_cli_json_human_and_machine_modes(capsys):
+    payload = {"items": [{"name": "alpha"}, {"name": "beta"}]}
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=payload))
+
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        # Machine --json envelope
+        code = run_cli(["json", "https://api.example.com/items", "$.items[*].name", "--json"])
+        captured = capsys.readouterr()
+        assert code == ExitCode.OK
+        assert captured.err == ""
+        parsed = json.loads(captured.out)
+        assert parsed == {
+            "ok": True,
+            "url": "https://api.example.com/items",
+            "pattern": "$.items[*].name",
+            "count": 2,
+            "data": ["alpha", "beta"],
+        }
+
+        # --raw for direct jq piping
+        code = run_cli(["json", "https://api.example.com/items", "$.items[*].name", "--raw", "--compact"])
+        captured = capsys.readouterr()
+        assert code == ExitCode.OK
+        assert captured.out.strip() == '["alpha","beta"]'
+
+        # Human default without pattern unwraps root document
+        code = run_cli(["json", "https://api.example.com/items"])
+        captured = capsys.readouterr()
+        assert code == ExitCode.OK
+        assert json.loads(captured.out) == payload
+
+
+def test_cli_json_post_with_headers_and_data(capsys):
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["method"] = request.method
+        seen["header"] = request.headers.get("X-Custom")
+        seen["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"created": True})
+
+    transport = httpx.MockTransport(handler)
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        code = run_cli([
+            "json",
+            "https://api.example.com/create",
+            "-X",
+            "POST",
+            "-H",
+            "X-Custom: ok",
+            "-d",
+            '{"name": "demo"}',
+            "--json",
+        ])
+        captured = capsys.readouterr()
+
+    assert code == ExitCode.OK
+    assert seen == {"method": "POST", "header": "ok", "body": {"name": "demo"}}
+    assert json.loads(captured.out)["data"] == [{"created": True}]
+
+
+def test_cli_text_markdown_and_json_mode(capsys):
+    html = "<html><body><h1>Hello</h1><p>World</p></body></html>"
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, text=html))
+
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        code = run_cli(["text", "https://example.com", "--format", "clean_text"])
+        captured = capsys.readouterr()
+        assert code == ExitCode.OK
+        assert "Hello" in captured.out
+        assert "World" in captured.out
+
+        code = run_cli(["text", "https://example.com", "--format", "raw_html", "--json"])
+        captured = capsys.readouterr()
+        assert code == ExitCode.OK
+        envelope = json.loads(captured.out)
+        assert envelope["ok"] is True
+        assert envelope["format"] == "raw_html"
+        assert envelope["content"] == html
+
+
+def test_cli_batch_json_from_stdin_and_partial_failure(capsys, monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/ok":
+            return httpx.Response(200, json={"v": 42})
+        return httpx.Response(500, text="server error")
+
+    transport = httpx.MockTransport(handler)
+    stdin_payload = json.dumps([
+        {"url": "https://api.example.com/ok", "pattern": "$.v"},
+        {"url": "https://api.example.com/fail", "pattern": "$.v"},
+    ])
+    monkeypatch.setattr("sys.stdin", io.StringIO(stdin_payload))
+
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        code = run_cli(["batch-json", "-i", "-", "--json"])
+        captured = capsys.readouterr()
+
+    assert code == ExitCode.RUNTIME
+    assert captured.err == ""
+    data = json.loads(captured.out)
+    assert data["ok"] is False
+    assert data["total"] == 2
+    assert data["succeeded"] == 1
+    assert data["failed"] == 1
+    assert data["results"][0]["content"] == [42]
+    assert data["results"][1]["success"] is False
+
+
+def test_cli_batch_text_plain_output(capsys):
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, text=f"body:{req.url.path}"))
+
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        code = run_cli([
+            "batch-text",
+            "https://example.com/a",
+            "https://example.com/b",
+            "--format",
+            "raw_html",
+            "--plain",
+        ])
+        captured = capsys.readouterr()
+
+    assert code == ExitCode.OK
+    lines = captured.out.strip().splitlines()
+    assert lines == [
+        "OK\thttps://example.com/a\tbody:/a",
+        "OK\thttps://example.com/b\tbody:/b",
+    ]
+
+
+def test_cli_ssrf_block_returns_usage_exit_code_and_json_error(capsys):
+    code = run_cli(["json", "http://127.0.0.1:8080/secret", "--json"])
+    captured = capsys.readouterr()
+    assert code == ExitCode.USAGE
+    assert captured.out == ""
+    err_payload = json.loads(captured.err)
+    assert err_payload["ok"] is False
+    assert err_payload["error"]["type"] == "validation_error"
+    assert err_payload["error"]["code"] == int(ExitCode.USAGE)
+
+
+def test_cli_http_error_returns_network_exit_code(capsys):
+    transport = httpx.MockTransport(lambda req: httpx.Response(404, text="not found"))
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        code = run_cli(["json", "https://api.example.com/missing", "--no-color"])
+        captured = capsys.readouterr()
+
+    assert code == ExitCode.NETWORK
+    assert captured.out == ""
+    assert "error[http_status_error]: HTTP 404" in captured.err
+
+
+def test_cli_oversized_batch_returns_usage_exit_code(capsys):
+    code = run_cli([
+        "batch-text",
+        "https://a.example",
+        "https://b.example",
+        "--max-batch",
+        "1",
+        "--json",
+    ])
+    captured = capsys.readouterr()
+    assert code == ExitCode.USAGE
+    assert captured.out == ""
+    err_payload = json.loads(captured.err)
+    assert err_payload["ok"] is False
+    assert err_payload["error"]["type"] == "validation_error"
+    assert "hint" in err_payload["error"]

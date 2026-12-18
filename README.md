@@ -126,6 +126,35 @@ Add this to your Windsurf MCP config file. See [Windsurf MCP docs](https://docs.
 
 </details>
 
+## CLI Mode (`uv tool` / `uvx`)
+
+Use the standalone `fetch-jsonpath` CLI directly from your terminal or AI agent shell without running an MCP server:
+
+```bash
+# Install globally as a uv tool (exposes both `fetch-jsonpath` and `fetch-jsonpath-mcp`)
+uv tool install fetch-jsonpath-mcp
+
+# Or run on demand with uvx
+uvx --from fetch-jsonpath-mcp fetch-jsonpath json https://api.github.com/repos/ackness/fetch-jsonpath-mcp '$.stargazers_count'
+```
+
+Common commands (every command supports `--json` for deterministic machine-readable output on `stdout` and structured errors on `stderr`):
+
+```bash
+# Extract JSON with JSONPath (human-readable by default, --json for agents, --raw for jq)
+fetch-jsonpath json https://api.example.com/users '$.items[*].name' --json
+fetch-jsonpath json https://api.example.com/items -X POST -d '{"name":"demo"}' -H 'Accept: application/json' --raw
+
+# Fetch web page content as Markdown, clean_text, or raw_html
+fetch-jsonpath text https://example.com --format markdown
+
+# Concurrent batch extraction from args, file, or stdin ('-')
+printf 'https://a.example\nhttps://b.example\n' | fetch-jsonpath batch-text -i - --json
+fetch-jsonpath batch-json -i requests.json --max-concurrency 5 --json
+```
+
+Typed exit codes: `0` success, `1` runtime / JSON decode / partial batch failure, `2` usage / validation / blocked SSRF target, `3` network / timeout / HTTP 4xx–5xx error.
+
 ## Development Setup
 
 ### 1. Install Dependencies
