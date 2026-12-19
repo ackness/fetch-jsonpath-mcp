@@ -489,6 +489,20 @@ async def test_batch_extract_json_same_url_optimization():
 
 
 @pytest.mark.asyncio
+async def test_batch_extract_json_distinguishes_absent_and_empty_body():
+    with patch("jsonrpc_mcp.utils.fetch_url_content") as mock_fetch:
+        mock_fetch.return_value = '{"value": true}'
+
+        results = await batch_extract_json([
+            {"url": "http://example.com", "pattern": "$.value"},
+            {"url": "http://example.com", "pattern": "$.value", "data": {}},
+        ])
+
+    assert all(result["success"] for result in results)
+    assert mock_fetch.call_count == 2
+
+
+@pytest.mark.asyncio
 async def test_extract_json_extensions():
     """Test JSONPath extensions like len, keys, arithmetic, filtering"""
     from jsonrpc_mcp.utils import extract_json

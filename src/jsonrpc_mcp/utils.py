@@ -553,10 +553,9 @@ async def fetch_url_content(
 
     # Merge additional headers with config headers (user headers override defaults)
     if headers:
-        if config.get("headers"):
-            config["headers"].update(headers)
-        else:
-            config["headers"] = headers
+        merged_headers = httpx.Headers(config.get("headers"))
+        merged_headers.update(headers)
+        config["headers"] = dict(merged_headers)
     follow_redirects = config.pop("follow_redirects", True)
 
     # Validate every request hop (including redirects)
@@ -740,7 +739,11 @@ async def batch_extract_json(url_patterns: list[dict[str, Any]]) -> list[dict[st
         
         # Create a unique key for the same URL with same request parameters
         import hashlib
-        request_key = f"{url}:{method}:{json.dumps(data, sort_keys=True) if data else ''}:{json.dumps(headers, sort_keys=True) if headers else ''}"
+        request_key = (
+            f"{url}:{method}:"
+            f"{json.dumps(data, sort_keys=True) if data is not None else ''}:"
+            f"{json.dumps(headers, sort_keys=True) if headers else ''}"
+        )
         request_hash = hashlib.md5(request_key.encode()).hexdigest()
         
         if request_hash not in request_groups:
