@@ -164,22 +164,17 @@ Typed exit codes: `0` success, `1` runtime / JSON decode / partial batch failure
 uv sync
 ```
 
-### 2. Start Demo Server (Optional)
-
-```bash
-# Start demo server on port 8080
-uv run demo/demo_server.py
-```
-
-### 3. Run MCP Server
+### 2. Run MCP Server
 
 ```bash
 uv run fetch-jsonpath-mcp
 ```
 
-## Demo Server Data
+> **SSRF protection note:** Outbound requests to `localhost`, loopback, link-local, and private network addresses are blocked by default for security. The sample server in `demo/demo_server.py` is kept as a reference payload fixture; use public HTTPS/HTTP endpoints when testing the CLI or MCP server.
 
-The demo server at `http://localhost:8080` returns:
+## Sample JSON Payload
+
+Suppose an API endpoint at `https://api.example.com/data` returns:
 
 ```json
 {
@@ -201,7 +196,7 @@ Extract JSON data using JSONPath patterns with support for all HTTP methods.
 {
   "name": "fetch-json",
   "arguments": {
-    "url": "http://localhost:8080",
+    "url": "https://api.example.com/data",
     "pattern": "foo[*].baz",
     "method": "GET"
   }
@@ -213,7 +208,7 @@ Returns: `[1, 2]`
 - `url` (required): Target URL
 - `pattern` (optional): JSONPath pattern for data extraction
 - `method` (optional): HTTP method (GET, POST, PUT, DELETE, etc.) - Default: "GET"
-- `data` (optional): Request body for POST/PUT requests
+- `data` (optional): Request body for POST/PUT/PATCH requests (JSON object, array, or string)
 - `headers` (optional): Additional HTTP headers
 
 ### `fetch-text`
@@ -223,12 +218,12 @@ Fetch web content with intelligent text extraction. **Defaults to Markdown forma
 {
   "name": "fetch-text",
   "arguments": {
-    "url": "http://localhost:8080",
+    "url": "https://example.com",
     "output_format": "clean_text"
   }
 }
 ```
-Returns: Clean text representation of the JSON data
+Returns: Clean text representation of the page content
 
 **Output Formats:**
 - `"markdown"` (default): Converts HTML to clean Markdown format
@@ -238,7 +233,7 @@ Returns: Clean text representation of the JSON data
 **Parameters:**
 - `url` (required): Target URL
 - `method` (optional): HTTP method - Default: "GET"
-- `data` (optional): Request body for POST/PUT requests
+- `data` (optional): Request body for POST/PUT/PATCH requests (JSON object, array, or string)
 - `headers` (optional): Additional HTTP headers
 - `output_format` (optional): Output format - Default: "markdown"
 
@@ -250,19 +245,19 @@ Process multiple URLs with different JSONPath patterns concurrently.
   "name": "batch-fetch-json",
   "arguments": {
     "requests": [
-      {"url": "http://localhost:8080", "pattern": "foo[*].baz"},
-      {"url": "http://localhost:8080", "pattern": "bar.items[*]"}
+      {"url": "https://api.example.com/data", "pattern": "foo[*].baz"},
+      {"url": "https://api.example.com/data", "pattern": "bar.items[*]"}
     ]
   }
 }
 ```
-Returns: `[{"url": "http://localhost:8080", "pattern": "foo[*].baz", "success": true, "content": [1, 2]}, {"url": "http://localhost:8080", "pattern": "bar.items[*]", "success": true, "content": [10, 20, 30]}]`
+Returns: `[{"url": "https://api.example.com/data", "pattern": "foo[*].baz", "method": "GET", "success": true, "content": [1, 2]}, {"url": "https://api.example.com/data", "pattern": "bar.items[*]", "method": "GET", "success": true, "content": [10, 20, 30]}]`
 
 **Request Object Parameters:**
 - `url` (required): Target URL
 - `pattern` (optional): JSONPath pattern
 - `method` (optional): HTTP method - Default: "GET" 
-- `data` (optional): Request body
+- `data` (optional): Request body (JSON object, array, or string)
 - `headers` (optional): Additional HTTP headers
 
 ### `batch-fetch-text`
@@ -273,14 +268,14 @@ Fetch content from multiple URLs with intelligent text extraction.
   "name": "batch-fetch-text",
   "arguments": {
     "requests": [
-      "http://localhost:8080",
-      {"url": "http://localhost:8080", "output_format": "raw_html"}
+      "https://example.com",
+      {"url": "https://example.com", "output_format": "raw_html"}
     ],
     "output_format": "markdown"
   }
 }
 ```
-Returns: `[{"url": "http://localhost:8080", "success": true, "content": "# Demo Server Data\n\n..."}, {"url": "http://localhost:8080", "success": true, "content": "{\"foo\": [{\"baz\": 1, \"qux\": \"a\"}, {\"baz\": 2, \"qux\": \"b\"}]..."}]`
+Returns: `[{"url": "https://example.com", "success": true, "content": "Example Domain\n\n..."}, {"url": "https://example.com", "success": true, "content": "<!doctype html>..."}]`
 
 **Supports:**
 - Simple URL strings

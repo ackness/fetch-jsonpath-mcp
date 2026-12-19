@@ -7,9 +7,14 @@ import asyncio
 import sys
 from collections.abc import Sequence
 
-import httpx
-
-from ..utils import batch_extract_json, batch_fetch_urls, extract_json, fetch_url_content
+from ..utils import (
+    BODY_DISALLOWED_METHODS,
+    batch_extract_json,
+    batch_fetch_urls,
+    extract_json,
+    fetch_url_content,
+    merge_headers_case_insensitive,
+)
 from .errors import CliError, ExitCode, classify_exception
 from .io import (
     apply_runtime_env_overrides,
@@ -23,28 +28,58 @@ from .output import render_batch_results, render_error, render_json_result, rend
 from .parser import build_parser
 
 
-def _validate_body_method(method: str, data: object) -> None:
-    if data is not None and method.upper() in {"GET", "DELETE", "HEAD", "OPTIONS"}:
+def _validate_body_method(method: object, data: object) -> None:
+    if not isinstance(method, str) or not method.strip():
         raise CliError(
-            f"{method.upper()} requests do not accept a request body.",
+            "HTTP method must be a non-empty string.",
+            code=ExitCode.USAGE,
+            error_type="usage_error",
+        )
+    normalized = method.strip().upper()
+    if data is not None and normalized in BODY_DISALLOWED_METHODS:
+        raise CliError(
+            f"{normalized} requests do not accept a request body.",
             code=ExitCode.USAGE,
             error_type="usage_error",
             hint="Use POST, PUT, or PATCH to send a request body.",
         )
 
 
-def _merge_headers(
-    default_headers: dict[str, str],
-    request_headers: object,
-) -> dict[str, str]:
-    merged = httpx.Headers(default_headers)
-    if isinstance(request_headers, dict):
-        merged.update(request_headers)
-    return dict(merged)
+def _apply_batch_defaults(
+    req: dict,
+    *,
+    method: str,
+    data: object,
+    headers: dict[str, str] | None,
+) -> dict:
+    req.setdefault("method", method)
+    item_method = req["method"].strip().upper()
+    if data is not None and item_method not in BODY_DISALLOWED_METHODS:
+        req.setdefault("data", data)
+    if headers:
+        req_headers = req.get("headers")
+        override = req_headers if isinstance(req_headers, dict) else None
+        req["headers"] = merge_headers_case_insensitive(headers, override)
+    return req
+
+
+def _check_stdin_conflict(input_source: str | None, data_file: str | None) -> None:
+    if input_source == "-" and data_file == "-":
+        raise CliError(
+            "Cannot read both --input and --data-file from stdin ('-').",
+            code=ExitCode.USAGE,
+            error_type="usage_error",
+        )
 
 
 async def _run_command(args: argparse.Namespace) -> ExitCode:
     if args.command == "json":
+        if args.pattern is not None and args.pattern_flag is not None:
+            raise CliError(
+                "Pass either positional pattern or --pattern, not both.",
+                code=ExitCode.USAGE,
+                error_type="usage_error",
+            )
         pattern = args.pattern_flag if args.pattern_flag is not None else args.pattern
         validate_jsonpath(pattern)
         headers = parse_headers(args.header)
@@ -102,16 +137,14 @@ async def _run_command(args: argparse.Namespace) -> ExitCode:
         return ExitCode.OK
 
     if args.command == "batch-json":
+        _check_stdin_conflict(args.input_source, args.data_file)
         requests = load_batch_json_requests(args.urls, args.input_source, args.pattern)
         headers = parse_headers(args.header)
         data = load_request_data(args.data, args.data_file)
+        _validate_body_method(args.method, data)
         if headers or data is not None or args.method.upper() != "GET":
             for req in requests:
-                req.setdefault("method", args.method)
-                if data is not None:
-                    req.setdefault("data", data)
-                if headers:
-                    req["headers"] = _merge_headers(headers, req.get("headers"))
+                _apply_batch_defaults(req, method=args.method, data=data, headers=headers)
         for req in requests:
             validate_jsonpath(req.get("pattern"))
             _validate_body_method(req.get("method", args.method), req.get("data"))
@@ -134,19 +167,22 @@ async def _run_command(args: argparse.Namespace) -> ExitCode:
         return ExitCode.OK if all(r.get("success") for r in results) else ExitCode.RUNTIME
 
     if args.command == "batch-text":
+        _check_stdin_conflict(args.input_source, args.data_file)
         raw_items = load_batch_text_requests(args.urls, args.input_source)
         headers = parse_headers(args.header)
         data = load_request_data(args.data, args.data_file)
+        _validate_body_method(args.method, data)
         items: list[str | dict] = []
         if headers or data is not None or args.method.upper() != "GET":
-            for item in raw_items:
-                req = {"url": item} if isinstance(item, str) else dict(item)
-                req.setdefault("method", args.method)
-                if data is not None:
-                    req.setdefault("data", data)
-                if headers:
-                    req["headers"] = _merge_headers(headers, req.get("headers"))
-                items.append(req)
+            items = [
+                _apply_batch_defaults(
+                    {"url": item} if isinstance(item, str) else dict(item),
+                    method=args.method,
+                    data=data,
+                    headers=headers,
+                )
+                for item in raw_items
+            ]
         else:
             items = raw_items
         for item in items:
@@ -186,7 +222,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     try:
         args = parser.parse_args(raw_argv)
     except CliError as exc:
-        render_error(exc, as_json="--json" in raw_argv, no_color=False)
+        render_error(exc, as_json="--json" in raw_argv, no_color="--no-color" in raw_argv)
         return int(exc.code)
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else int(ExitCode.USAGE)

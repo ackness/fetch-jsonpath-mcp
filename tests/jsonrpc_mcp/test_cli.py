@@ -380,3 +380,125 @@ def test_cli_batch_request_headers_override_cli_headers_case_insensitively(
     assert code == ExitCode.OK
     assert captured.err == ""
     assert seen_accept == ["application/json"]
+
+
+def test_cli_rejects_out_of_range_numeric_flags(capsys):
+    with (
+        patch("jsonrpc_mcp.cli.app.fetch_url_content", new_callable=AsyncMock) as fetch,
+        patch("jsonrpc_mcp.cli.app.batch_extract_json", new_callable=AsyncMock) as batch,
+    ):
+        for argv in [
+            ["json", "https://example.com", "--timeout", "0", "--json"],
+            ["json", "https://example.com", "--timeout", "-1", "--json"],
+            ["json", "https://example.com", "--timeout", "301", "--json"],
+            ["json", "https://example.com", "--max-size", "0", "--json"],
+            ["json", "https://example.com", "--max-size", "999999999", "--json"],
+            ["batch-json", "https://example.com", "--max-batch", "0", "--json"],
+            ["batch-json", "https://example.com", "--max-batch", "501", "--json"],
+            ["batch-json", "https://example.com", "--max-concurrency", "0", "--json"],
+            ["batch-json", "https://example.com", "--max-concurrency", "101", "--json"],
+        ]:
+            code = run_cli(argv)
+            captured = capsys.readouterr()
+            assert code == ExitCode.USAGE, f"Expected USAGE for {argv}"
+            assert captured.out == ""
+            assert json.loads(captured.err)["error"]["type"] == "usage_error"
+
+    assert fetch.await_count == 0
+    assert batch.await_count == 0
+
+
+def test_cli_batch_rejects_json_object_and_invalid_item_fields(capsys, monkeypatch):
+    bad_inputs = [
+        '{"url": "https://example.com"}',
+        '[{"url": "https://example.com", "method": null}]',
+        '[{"url": "https://example.com", "pattern": 123}]',
+        '[{"url": "https://example.com", "headers": "not-a-dict"}]',
+        '[{"url": "https://example.com", "headers": {"X-Num": 1}}]',
+    ]
+    for payload in bad_inputs:
+        monkeypatch.setattr("sys.stdin", io.StringIO(payload))
+        code = run_cli(["batch-json", "-i", "-", "--json"])
+        captured = capsys.readouterr()
+        assert code == ExitCode.USAGE, f"Expected USAGE for {payload}"
+        assert captured.out == ""
+        assert json.loads(captured.err)["error"]["type"] == "usage_error"
+
+    monkeypatch.setattr("sys.stdin", io.StringIO('[{"url": "https://example.com", "output_format": "bogus"}]'))
+    code = run_cli(["batch-text", "-i", "-", "--json"])
+    captured = capsys.readouterr()
+    assert code == ExitCode.USAGE
+    assert json.loads(captured.err)["error"]["type"] == "usage_error"
+
+
+def test_cli_batch_post_data_not_injected_into_explicit_get_item(capsys, monkeypatch):
+    seen: list[tuple[str, str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, request.method, request.content))
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(json.dumps([
+            {"url": "https://api.example.com/get-item", "method": "GET"},
+            {"url": "https://api.example.com/post-item"},
+        ])),
+    )
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        code = run_cli(["batch-json", "-i", "-", "-X", "POST", "-d", '{"k": 1}', "--json"])
+        captured = capsys.readouterr()
+
+    assert code == ExitCode.OK
+    assert captured.err == ""
+    seen_by_path = {path: (method, body) for path, method, body in seen}
+    assert seen_by_path["/get-item"] == ("GET", b"")
+    assert seen_by_path["/post-item"] == ("POST", b'{"k":1}')
+
+
+def test_cli_json_post_array_data_sets_json_content_type(capsys):
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["content_type"] = request.headers.get("content-type")
+        seen["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"count": len(seen["body"])})
+
+    transport = httpx.MockTransport(handler)
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        code = run_cli(["json", "https://api.example.com/bulk", "-X", "POST", "-d", "[1, 2, 3]", "--json"])
+        captured = capsys.readouterr()
+
+    assert code == ExitCode.OK
+    assert seen == {"content_type": "application/json", "body": [1, 2, 3]}
+    assert json.loads(captured.out)["data"] == [{"count": 3}]
+
+
+def test_cli_rejects_conflicting_pattern_and_double_stdin_and_honors_no_color(capsys, monkeypatch):
+    code = run_cli(["json", "https://example.com", "$.a", "-p", "$.b", "--json"])
+    captured = capsys.readouterr()
+    assert code == ExitCode.USAGE
+    assert "not both" in json.loads(captured.err)["error"]["message"]
+
+    monkeypatch.setattr("sys.stdin", io.StringIO('[{"url": "https://example.com"}]'))
+    code = run_cli(["batch-json", "-i", "-", "--data-file", "-", "-X", "POST", "--json"])
+    captured = capsys.readouterr()
+    assert code == ExitCode.USAGE
+    assert "stdin" in json.loads(captured.err)["error"]["message"]
+
+    class FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    fake_err = FakeTTY()
+    monkeypatch.setattr("sys.stderr", fake_err)
+    code = run_cli(["json", "--no-color"])
+    assert code == ExitCode.USAGE
+    assert "\x1b[" not in fake_err.getvalue()
