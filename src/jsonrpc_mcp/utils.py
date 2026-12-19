@@ -515,10 +515,9 @@ async def fetch_url_content(
 
     # Merge additional headers with config headers (user headers override defaults)
     if headers:
-        if config.get("headers"):
-            config["headers"].update(headers)
-        else:
-            config["headers"] = headers
+        merged_headers = httpx.Headers(config.get("headers"))
+        merged_headers.update(headers)
+        config["headers"] = dict(merged_headers)
     follow_redirects = config.pop("follow_redirects", True)
 
     # Validate every request hop (including redirects)
