@@ -36,6 +36,7 @@ Issues = "https://github.com/ackness/fetch-jsonpath-mcp/issues"
 
 [project.scripts]
 fetch-jsonpath-mcp = "jsonrpc_mcp.server:run"
+fetch-jsonpath = "jsonrpc_mcp.cli:main"
 
 [dependency-groups]
 dev = [
