@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import io
 import json
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
 from jsonrpc_mcp.cli.app import run_cli
 from jsonrpc_mcp.cli.errors import ExitCode
+from jsonrpc_mcp.cli.io import parse_headers
 
 
 def _mock_client_factory(transport: httpx.MockTransport):
@@ -256,3 +257,115 @@ def test_cli_sanitizes_ansi_escapes_on_tty_only():
         stdout=pipe_out,
     )
     assert "\x1b[31m" in pipe_out.getvalue()
+
+
+def test_cli_argument_errors_honor_json_mode(capsys):
+    code = run_cli(["json", "--json"])
+    captured = capsys.readouterr()
+    assert code == ExitCode.USAGE
+    assert captured.out == ""
+    error = json.loads(captured.err)
+    assert error["ok"] is False
+    assert error["error"]["type"] == "usage_error"
+
+    code = run_cli(["json"])
+    captured = capsys.readouterr()
+    assert code == ExitCode.USAGE
+    assert captured.out == ""
+
+
+def test_cli_invalid_jsonpath_does_not_fetch(capsys):
+    with patch("jsonrpc_mcp.cli.app.fetch_url_content", new_callable=AsyncMock) as fetch:
+        code = run_cli(["json", "https://example.com", "$[", "-X", "POST"])
+        captured = capsys.readouterr()
+
+    assert code == ExitCode.USAGE
+    assert captured.out == ""
+    assert fetch.await_count == 0
+
+
+def test_cli_batch_invalid_jsonpath_does_not_fetch(capsys, monkeypatch):
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(json.dumps([{"url": "https://example.com", "pattern": "$["}])),
+    )
+    with patch("jsonrpc_mcp.cli.app.batch_extract_json", new_callable=AsyncMock) as extract:
+        code = run_cli(["batch-json", "-i", "-"])
+        captured = capsys.readouterr()
+
+    assert code == ExitCode.USAGE
+    assert captured.out == ""
+    assert extract.await_count == 0
+
+
+def test_cli_rejects_body_for_delete_without_fetch(capsys):
+    with patch("jsonrpc_mcp.cli.app.fetch_url_content", new_callable=AsyncMock) as fetch:
+        code = run_cli(["json", "https://example.com", "-X", "DELETE", "-d", "{}"])
+        captured = capsys.readouterr()
+
+    assert code == ExitCode.USAGE
+    assert captured.out == ""
+    assert fetch.await_count == 0
+
+
+def test_cli_accept_header_replaces_default_and_duplicate(capsys):
+    seen_accept: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_accept.extend(request.headers.get_list("accept"))
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        code = run_cli([
+            "json",
+            "https://api.example.com/items",
+            "-H",
+            "accept: text/plain",
+            "--json",
+        ])
+        captured = capsys.readouterr()
+
+    assert code == ExitCode.OK
+    assert captured.err == ""
+    assert seen_accept == ["text/plain"]
+    assert parse_headers(["Accept: first", "accept: second"]) == {"accept": "second"}
+
+
+def test_cli_batch_request_headers_override_cli_headers_case_insensitively(
+    capsys, monkeypatch
+):
+    seen_accept: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_accept.extend(request.headers.get_list("accept"))
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(json.dumps([{
+            "url": "https://api.example.com/items",
+            "headers": {"accept": "application/json"},
+        }])),
+    )
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        code = run_cli([
+            "batch-json",
+            "-i",
+            "-",
+            "-H",
+            "Accept: text/plain",
+            "--json",
+        ])
+        captured = capsys.readouterr()
+
+    assert code == ExitCode.OK
+    assert captured.err == ""
+    assert seen_accept == ["application/json"]

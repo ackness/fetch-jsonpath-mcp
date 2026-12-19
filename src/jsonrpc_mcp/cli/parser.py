@@ -5,7 +5,17 @@ from __future__ import annotations
 import argparse
 from importlib.metadata import PackageNotFoundError, version
 
-from .errors import ExitCode
+from .errors import CliError, ExitCode
+
+
+class _CliArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise CliError(
+            message,
+            code=ExitCode.USAGE,
+            error_type="usage_error",
+            hint=f"Run '{self.prog} --help' for usage.",
+        )
 
 
 def _get_version() -> str:
@@ -138,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
         f"  {int(ExitCode.USAGE)}  Invalid arguments, blocked SSRF target, or validation error\n"
         f"  {int(ExitCode.NETWORK)}  Network, DNS timeout, or HTTP 4xx/5xx error\n"
     )
-    parser = argparse.ArgumentParser(
+    parser = _CliArgumentParser(
         prog="fetch-jsonpath",
         description="Fetch web pages and extract JSON via JSONPath from the command line (human- & agent-friendly).",
         epilog=epilog,

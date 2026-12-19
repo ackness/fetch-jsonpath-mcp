@@ -10,6 +10,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
+from jsonpath_ng import parse
+from jsonpath_ng.ext import parse as ext_parse
+
 from .errors import CliError, ExitCode
 
 
@@ -18,7 +22,7 @@ def parse_headers(header_args: list[str] | None) -> dict[str, str] | None:
     if not header_args:
         return None
 
-    headers: dict[str, str] = {}
+    headers = httpx.Headers()
     for raw in header_args:
         if ":" not in raw:
             raise CliError(
@@ -36,7 +40,32 @@ def parse_headers(header_args: list[str] | None) -> dict[str, str] | None:
                 error_type="usage_error",
             )
         headers[name] = value.strip()
-    return headers
+    return dict(headers)
+
+
+def validate_jsonpath(pattern: str | None) -> None:
+    """Validate a JSONPath expression using the same parser fallback as extraction."""
+    if not pattern or pattern.strip() in {"", "$", "$.", "@"}:
+        return
+    if len(pattern) > 1000:
+        raise CliError(
+            "JSONPath pattern too long (max 1000 characters)",
+            code=ExitCode.USAGE,
+            error_type="usage_error",
+        )
+
+    try:
+        ext_parse(pattern)
+    except Exception as ext_error:
+        try:
+            parse(pattern)
+        except Exception as basic_error:
+            error_msg = str(ext_error) if ext_error else str(basic_error)
+            raise CliError(
+                f"Invalid JSONPath pattern '{pattern}': {error_msg}",
+                code=ExitCode.USAGE,
+                error_type="usage_error",
+            ) from basic_error
 
 
 def _read_text_source(source: str) -> str:

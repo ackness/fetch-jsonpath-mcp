@@ -7,6 +7,8 @@ import asyncio
 import sys
 from collections.abc import Sequence
 
+import httpx
+
 from ..utils import batch_extract_json, batch_fetch_urls, extract_json, fetch_url_content
 from .errors import CliError, ExitCode, classify_exception
 from .io import (
@@ -15,16 +17,39 @@ from .io import (
     load_batch_text_requests,
     load_request_data,
     parse_headers,
+    validate_jsonpath,
 )
 from .output import render_batch_results, render_error, render_json_result, render_text_result
 from .parser import build_parser
 
 
+def _validate_body_method(method: str, data: object) -> None:
+    if data is not None and method.upper() in {"GET", "DELETE", "HEAD", "OPTIONS"}:
+        raise CliError(
+            f"{method.upper()} requests do not accept a request body.",
+            code=ExitCode.USAGE,
+            error_type="usage_error",
+            hint="Use POST, PUT, or PATCH to send a request body.",
+        )
+
+
+def _merge_headers(
+    default_headers: dict[str, str],
+    request_headers: object,
+) -> dict[str, str]:
+    merged = httpx.Headers(default_headers)
+    if isinstance(request_headers, dict):
+        merged.update(request_headers)
+    return dict(merged)
+
+
 async def _run_command(args: argparse.Namespace) -> ExitCode:
     if args.command == "json":
         pattern = args.pattern_flag if args.pattern_flag is not None else args.pattern
+        validate_jsonpath(pattern)
         headers = parse_headers(args.header)
         data = load_request_data(args.data, args.data_file)
+        _validate_body_method(args.method, data)
         with apply_runtime_env_overrides(
             timeout=args.timeout,
             max_size=args.max_size,
@@ -52,6 +77,7 @@ async def _run_command(args: argparse.Namespace) -> ExitCode:
     if args.command == "text":
         headers = parse_headers(args.header)
         data = load_request_data(args.data, args.data_file)
+        _validate_body_method(args.method, data)
         with apply_runtime_env_overrides(
             timeout=args.timeout,
             max_size=args.max_size,
@@ -85,10 +111,10 @@ async def _run_command(args: argparse.Namespace) -> ExitCode:
                 if data is not None:
                     req.setdefault("data", data)
                 if headers:
-                    merged = dict(headers)
-                    if isinstance(req.get("headers"), dict):
-                        merged.update(req["headers"])
-                    req["headers"] = merged
+                    req["headers"] = _merge_headers(headers, req.get("headers"))
+        for req in requests:
+            validate_jsonpath(req.get("pattern"))
+            _validate_body_method(req.get("method", args.method), req.get("data"))
         with apply_runtime_env_overrides(
             timeout=args.timeout,
             max_size=args.max_size,
@@ -119,13 +145,15 @@ async def _run_command(args: argparse.Namespace) -> ExitCode:
                 if data is not None:
                     req.setdefault("data", data)
                 if headers:
-                    merged = dict(headers)
-                    if isinstance(req.get("headers"), dict):
-                        merged.update(req["headers"])
-                    req["headers"] = merged
+                    req["headers"] = _merge_headers(headers, req.get("headers"))
                 items.append(req)
         else:
             items = raw_items
+        for item in items:
+            if isinstance(item, dict):
+                _validate_body_method(item.get("method", args.method), item.get("data"))
+            else:
+                _validate_body_method(args.method, data)
         with apply_runtime_env_overrides(
             timeout=args.timeout,
             max_size=args.max_size,
@@ -157,6 +185,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
     try:
         args = parser.parse_args(raw_argv)
+    except CliError as exc:
+        render_error(exc, as_json="--json" in raw_argv, no_color=False)
+        return int(exc.code)
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else int(ExitCode.USAGE)
         return code
