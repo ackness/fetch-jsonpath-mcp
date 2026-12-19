@@ -1,6 +1,7 @@
 import asyncio
 import gzip
 import json
+import os
 import socket
 import zlib
 from unittest.mock import AsyncMock, patch
@@ -14,6 +15,8 @@ from jsonrpc_mcp.utils import (
     _SSRFProtectedNetworkBackend,
     batch_extract_json,
     batch_fetch_urls,
+    extract_json,
+    extract_text_content,
     fetch_url_content,
     get_default_browser_headers,
     get_http_client_config,
@@ -33,14 +36,14 @@ def _mock_client_factory(transport: httpx.MockTransport):
 
 @pytest.mark.asyncio
 async def test_get_http_client_config():
-    """Test HTTP client configuration from environment"""
+    """Test HTTP client configuration from environment without mutating process proxy env."""
     with patch.dict('os.environ', {
         'JSONRPC_MCP_TIMEOUT': '30.0',
         'JSONRPC_MCP_VERIFY': 'false',
         'JSONRPC_MCP_FOLLOW_REDIRECTS': 'true',
         'JSONRPC_MCP_HEADERS': '{"Authorization": "Bearer token"}',
         'JSONRPC_MCP_PROXY': 'http://proxy:8080'
-    }):
+    }, clear=True):
         config = await get_http_client_config()
         
         assert config['timeout'] == 30.0
@@ -52,6 +55,42 @@ async def test_get_http_client_config():
         assert "User-Agent" in config['headers']  # Default browser header
         assert "Accept" in config['headers']      # Default browser header
         assert config['trust_env']
+        assert config['proxy'] == 'http://proxy:8080'
+        assert "HTTP_PROXY" not in os.environ
+        assert "HTTPS_PROXY" not in os.environ
+
+
+@pytest.mark.asyncio
+async def test_get_http_client_config_headers_merge_case_insensitively():
+    """Lowercase JSONRPC_MCP_HEADERS keys replace default browser headers without duplicates."""
+    with patch.dict(
+        "os.environ",
+        {"JSONRPC_MCP_HEADERS": '{"user-agent": "MyBot/1.0", "accept": "application/vnd.api+json"}'},
+        clear=True,
+    ):
+        config = await get_http_client_config()
+
+    headers = httpx.Headers(config["headers"])
+    assert headers.get_list("user-agent") == ["MyBot/1.0"]
+    assert headers.get_list("accept") == ["application/vnd.api+json"]
+
+
+@pytest.mark.asyncio
+async def test_get_http_client_config_proxy_changes_and_clears_cleanly():
+    """Updating or unsetting JSONRPC_MCP_PROXY takes effect immediately without leaking into os.environ."""
+    with patch.dict("os.environ", {"JSONRPC_MCP_PROXY": "http://proxy1.example:8080"}, clear=True):
+        cfg1 = await get_http_client_config()
+        assert cfg1["proxy"] == "http://proxy1.example:8080"
+
+        os.environ["JSONRPC_MCP_PROXY"] = "http://proxy2.example:9090"
+        cfg2 = await get_http_client_config()
+        assert cfg2["proxy"] == "http://proxy2.example:9090"
+
+        os.environ.pop("JSONRPC_MCP_PROXY")
+        cfg3 = await get_http_client_config()
+        assert "proxy" not in cfg3
+        assert "HTTP_PROXY" not in os.environ
+        assert "HTTPS_PROXY" not in os.environ
 
 
 @pytest.mark.asyncio
@@ -267,7 +306,173 @@ async def test_fetch_url_content_stops_reading_trailing_bytes_after_gzip_eof():
         result = await fetch_url_content("http://example.com", as_json=True)
         assert result == '{"ok": true}'
 
-    assert chunks_read == 1
+    # Stops on the first non-gzip trailing chunk without buffering the remaining 49 chunks.
+    assert chunks_read == 2
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_decodes_concatenated_gzip_members():
+    """Test that RFC 1952 multi-member gzip responses are decoded completely (same chunk and across chunks)."""
+    part1 = gzip.compress(b'{"part1": 1, ')
+    part2 = gzip.compress(b'"part2": 2}')
+
+    class ByteChunksStream(httpx.AsyncByteStream):
+        def __init__(self, *chunks: bytes) -> None:
+            self._chunks = chunks
+
+        async def __aiter__(self):
+            for chunk in self._chunks:
+                yield chunk
+
+    # Case 1: Both members in a single chunk
+    transport_single = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=ByteChunksStream(part1 + part2),
+        )
+    )
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "1024"}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport_single)),
+    ):
+        result = await fetch_url_content("http://example.com", as_json=True)
+        assert json.loads(result) == {"part1": 1, "part2": 2}
+
+    # Case 2: Split right inside the 2-byte gzip magic header between members
+    transport_split = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=ByteChunksStream(part1 + part2[:1], part2[1:]),
+        )
+    )
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "1024"}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport_split)),
+    ):
+        result = await fetch_url_content("http://example.com", as_json=True)
+        assert json.loads(result) == {"part1": 1, "part2": 2}
+
+    # Case 3: Decompression bomb hidden in the second gzip member is still blocked
+    bomb_second = part1 + gzip.compress(b"A" * 100_000)
+    transport_bomb = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=ByteChunksStream(bomb_second),
+        )
+    )
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "100"}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport_bomb)),
+    ):
+        with pytest.raises(ValueError, match="exceeds maximum allowed"):
+            await fetch_url_content("http://example.com", as_json=False)
+
+    # Case 4: Excessive empty gzip members are capped to prevent CPU amplification
+    empty_members = gzip.compress(b"") * 1030
+    transport_many = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=ByteChunksStream(empty_members),
+        )
+    )
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_MAX_SIZE": "1024"}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport_many)),
+    ):
+        with pytest.raises(ValueError, match="Too many concatenated gzip members"):
+            await fetch_url_content("http://example.com", as_json=False)
+
+
+def test_extract_text_content_strips_script_style_and_preserves_word_boundaries():
+    """Markdown and clean_text remove script/style/noscript contents and keep adjacent blocks separated."""
+    html = (
+        "<html><head><title>Example Domain</title>"
+        "<style>body { color: red; }</style>"
+        "<script>alert('xss'); var secret = 1;</script></head>"
+        "<body><h1>Heading</h1><p>Paragraph text</p><noscript>Enable JS</noscript></body></html>"
+    )
+
+    md_out = extract_text_content(html, "markdown")
+    assert "color: red" not in md_out
+    assert "alert(" not in md_out
+    assert "Enable JS" not in md_out
+    assert "# Heading" in md_out
+    assert "Paragraph text" in md_out
+
+    clean_out = extract_text_content(html, "clean_text")
+    assert "color: red" not in clean_out
+    assert "alert(" not in clean_out
+    assert "Enable JS" not in clean_out
+    assert "Heading Paragraph text" in clean_out
+
+    with pytest.raises(ValueError, match="Unsupported output_format"):
+        extract_text_content(html, "invalid_format")
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_post_json_array_and_empty_json_error():
+    """POST with list data sends JSON with application/json, and empty 204 fails as_json=True."""
+    seen: list[tuple[str | None, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.headers.get("content-type"), request.content))
+        if request.url.path == "/empty":
+            return httpx.Response(204)
+        return httpx.Response(200, json={"received": json.loads(request.content)})
+
+    transport = httpx.MockTransport(handler)
+    with (
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        res = await fetch_url_content("http://example.com/list", as_json=True, method="POST", data=[1, 2, 3])
+        assert json.loads(res) == {"received": [1, 2, 3]}
+        assert seen[0] == ("application/json", b"[1,2,3]")
+
+        with pytest.raises(json.JSONDecodeError, match="empty"):
+            await fetch_url_content("http://example.com/empty", as_json=True)
+
+        with pytest.raises(ValueError, match="Unsupported request data type"):
+            await fetch_url_content("http://example.com/bad", as_json=True, method="POST", data=123)  # type: ignore[arg-type]
+
+        with pytest.raises(ValueError, match="Unsupported output_format"):
+            await fetch_url_content("http://example.com/text", as_json=False, output_format="nope")
+
+
+@pytest.mark.asyncio
+async def test_batch_helpers_handle_malformed_items_and_normalize_dedup_key():
+    """Batch helpers isolate invalid items instead of crashing and deduplicate case-insensitively."""
+    bad_text = await batch_fetch_urls([123], as_json=False)  # type: ignore[list-item]
+    assert len(bad_text) == 1
+    assert bad_text[0]["success"] is False
+    assert "URL string or a request object" in bad_text[0]["error"]
+
+    with pytest.raises(ValueError, match="Unsupported output_format"):
+        await batch_fetch_urls(["https://example.com"], as_json=False, output_format="nope")
+
+    with patch("jsonrpc_mcp.utils.fetch_url_content", return_value='{"a": 1, "b": 2}') as mock_fetch:
+        res = await batch_extract_json([
+            {"url": "https://example.com/data", "method": "get", "headers": {"Accept": "application/json"}, "pattern": "$.a"},
+            {"url": "https://example.com/data", "method": "GET", "headers": {"accept": "application/json"}, "pattern": "$.b"},
+            "not-a-dict",  # type: ignore[list-item]
+        ])
+    assert mock_fetch.call_count == 1
+    assert res[0]["success"] and res[0]["content"] == [1]
+    assert res[1]["success"] and res[1]["content"] == [2]
+    assert res[2]["success"] is False
+
+
+def test_extract_json_rejects_non_string_pattern():
+    with pytest.raises(ValueError, match="must be a string"):
+        extract_json('{"a": 1}', 123)  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
@@ -541,7 +746,7 @@ async def test_extract_json_extensions():
     assert result == [["user", "profile", "test"]]
     
     # Test multiple conditions filtering
-    result = extract_json(test_data, "$.users[?(@.age > 25 & @.city = \"NYC\")].name")
+    result = extract_json(test_data, "$.users[?(@.age > 25 && @.city = \"NYC\")].name")
     assert set(result) == {"John", "Bob"}  # Both John (30) and Bob (35) are > 25 and in NYC
 
 
@@ -573,7 +778,7 @@ async def test_extract_json_complex_extensions():
     # assert result == ["Downtown Plaza"]
     
     # Test filtering with complex conditions
-    result = extract_json(test_data, "$.products[?(@.category = \"fruit\" & @.price < 1.0)].name")
+    result = extract_json(test_data, "$.products[?(@.category = \"fruit\" && @.price < 1.0)].name")
     assert result == ["Banana"]
     
     # Test str() conversion

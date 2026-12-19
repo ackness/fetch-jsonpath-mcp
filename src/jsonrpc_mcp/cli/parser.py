@@ -37,7 +37,7 @@ def _add_http_options(parser: argparse.ArgumentParser) -> None:
         "-d",
         "--data",
         default=None,
-        help="Inline request body (JSON objects are auto-detected and sent as JSON).",
+        help="Inline request body (JSON objects and arrays are auto-detected and sent as JSON).",
     )
     http_group.add_argument(
         "--data-file",

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import ipaddress
 import json
 import os
@@ -13,9 +14,42 @@ from bs4 import BeautifulSoup
 from jsonpath_ng import parse
 from jsonpath_ng.ext import parse as ext_parse
 
+VALID_OUTPUT_FORMATS = frozenset({"markdown", "clean_text", "raw_html"})
+BODY_DISALLOWED_METHODS = frozenset({"GET", "DELETE", "HEAD", "OPTIONS"})
+MAX_TIMEOUT_SECONDS = 300.0
+MAX_RESPONSE_SIZE_BYTES = 100 * 1024 * 1024
+MAX_BATCH_SIZE_LIMIT = 500
+MAX_CONCURRENCY_LIMIT = 100
+_MAX_GZIP_MEMBERS = 1024
+_GZIP_MAGIC = b"\x1f\x8b"
+
 _REDIRECT_PRESERVED_HEADERS = frozenset(
     {"host", "content-length", "transfer-encoding", "cookie", "content-type"}
 )
+
+
+def _validate_output_format(output_format: str) -> None:
+    if output_format not in VALID_OUTPUT_FORMATS:
+        allowed = ", ".join(sorted(VALID_OUTPUT_FORMATS))
+        raise ValueError(f"Unsupported output_format '{output_format}'. Expected one of: {allowed}")
+
+
+def merge_headers_case_insensitive(
+    base: dict[str, str],
+    override: dict[str, str] | None,
+) -> dict[str, str]:
+    """Merge HTTP header dicts case-insensitively, letting override replace matching keys."""
+    merged: dict[str, str] = {}
+    key_map: dict[str, str] = {}
+    for source in (base, override or {}):
+        for key, value in source.items():
+            lowered = key.lower()
+            existing_key = key_map.get(lowered)
+            if existing_key is not None and existing_key != key:
+                del merged[existing_key]
+            key_map[lowered] = key
+            merged[key] = value
+    return merged
 
 
 def extract_json(json_str: str, pattern: str) -> list:
@@ -47,26 +81,32 @@ def extract_json(json_str: str, pattern: str) -> list:
     except json.JSONDecodeError as e:
         raise json.JSONDecodeError(f"Invalid JSON: {e.msg}", e.doc, e.pos)
     
-    if not pattern or pattern.strip() in {"", "$", "$.", "@"}:
+    if not pattern:
+        return [d]
+    if not isinstance(pattern, str):
+        raise ValueError("JSONPath pattern must be a string")
+    if pattern.strip() in {"", "$", "$.", "@"}:
         return [d]
     
     # Basic security: limit pattern length to prevent abuse
     if len(pattern) > 1000:
         raise ValueError("JSONPath pattern too long (max 1000 characters)")
     
-    # Try extended parser first (supports all extensions)
+    # Try extended parser first (supports all extensions), falling back to basic parser only on parse errors.
     try:
         jsonpath_expr = ext_parse(pattern)
-        return [match.value for match in jsonpath_expr.find(d)]
     except Exception as ext_error:
-        # Fallback to basic parser if extended parsing fails
         try:
             jsonpath_expr = parse(pattern)
-            return [match.value for match in jsonpath_expr.find(d)]
         except Exception as basic_error:
             # Report the more descriptive error from extended parser if available
             error_msg = str(ext_error) if ext_error else str(basic_error)
-            raise Exception(f"Invalid JSONPath pattern '{pattern}': {error_msg}")
+            raise ValueError(f"Invalid JSONPath pattern '{pattern}': {error_msg}") from basic_error
+
+    try:
+        return [match.value for match in jsonpath_expr.find(d)]
+    except Exception as eval_error:
+        raise RuntimeError(f"Failed to evaluate JSONPath pattern '{pattern}': {eval_error}") from eval_error
 
 
 def extract_text_content(html_content: str, output_format: str = "markdown") -> str:
@@ -79,54 +119,40 @@ def extract_text_content(html_content: str, output_format: str = "markdown") -> 
     
     Returns:
         Extracted content in the specified format
+
+    Raises:
+        ValueError: If output_format is not one of "markdown", "clean_text", or "raw_html"
     """
+    _validate_output_format(output_format)
+
     if output_format == "raw_html":
         return html_content
-    
+
     try:
-        from markdownify import markdownify as md
-        
+        soup = BeautifulSoup(html_content, "html.parser")
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+
         if output_format == "markdown":
-            # Convert HTML to Markdown
-            markdown_text = md(html_content, 
-                               heading_style="ATX",  # Use # for headings
-                               bullets="*",          # Use * for bullets
-                               strip=["script", "style", "noscript"])
-            
-            # Clean up extra whitespace
-            lines = (line.rstrip() for line in markdown_text.splitlines())
-            markdown_text = '\n'.join(line for line in lines if line.strip() or not line)
-            
-            return markdown_text.strip()
-            
-        elif output_format == "clean_text":
-            # Parse HTML with BeautifulSoup
-            soup = BeautifulSoup(html_content, 'html.parser')
-            
-            # Remove script and style elements
-            for script in soup(["script", "style", "noscript"]):
-                script.decompose()
-            
-            # Get text content
-            text = soup.get_text()
-            
-            # Break into lines and remove leading and trailing space on each
-            lines = (line.strip() for line in text.splitlines())
-            
-            # Break multi-headlines into a line each
-            chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
-            
-            # Drop blank lines
-            text = ' '.join(chunk for chunk in chunks if chunk)
-            
-            return text
-            
-        else:
-            # Unknown format, return raw HTML
-            return html_content
-            
+            from markdownify import MarkdownConverter
+
+            # Use convert_soup after decomposing non-content tags because markdownify's
+            # `strip` option drops only the wrapper tags while preserving inner JS/CSS text.
+            converter = MarkdownConverter(
+                heading_style="ATX",
+                bullets="*",
+            )
+            markdown_text = converter.convert_soup(soup)
+            lines = [line.rstrip() for line in markdown_text.splitlines()]
+            return "\n".join(lines).strip()
+
+        # output_format == "clean_text"
+        text = soup.get_text(separator="\n")
+        lines = (line.strip() for line in text.splitlines())
+        chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
+        return " ".join(chunk for chunk in chunks if chunk)
     except Exception:
-        # If processing fails, return original content
+        # If HTML parsing/conversion fails unexpectedly, return original content
         return html_content
 
 
@@ -164,13 +190,11 @@ def _get_env_custom_headers() -> dict[str, str]:
 
 async def get_http_client_config() -> dict[str, Any]:
     """Get HTTP client configuration from environment variables."""
-    import os
-    
     # Timeout (seconds)
     timeout_str = os.getenv("JSONRPC_MCP_TIMEOUT", "").strip()
     try:
         timeout = float(timeout_str) if timeout_str else 10.0
-        if timeout <= 0 or timeout > 300:  # Max 5 minutes
+        if timeout <= 0 or timeout > MAX_TIMEOUT_SECONDS:  # Max 5 minutes
             timeout = 10.0
     except ValueError:
         timeout = 10.0
@@ -179,7 +203,7 @@ async def get_http_client_config() -> dict[str, Any]:
     max_size_str = os.getenv("JSONRPC_MCP_MAX_SIZE", "").strip()
     try:
         max_size = int(max_size_str) if max_size_str else 10 * 1024 * 1024
-        if max_size <= 0 or max_size > 100 * 1024 * 1024:  # Max 100MB
+        if max_size <= 0 or max_size > MAX_RESPONSE_SIZE_BYTES:  # Max 100MB
             max_size = 10 * 1024 * 1024
     except ValueError:
         max_size = 10 * 1024 * 1024
@@ -192,18 +216,13 @@ async def get_http_client_config() -> dict[str, Any]:
     redirects_str = os.getenv("JSONRPC_MCP_FOLLOW_REDIRECTS", "").strip().lower()
     follow_redirects = True if redirects_str == "" else redirects_str in {"1", "true", "yes", "on"}
 
-    # Start with default browser headers
-    headers = get_default_browser_headers().copy()
-    
-    headers.update(_get_env_custom_headers())
+    # Merge custom headers case-insensitively over default browser headers
+    headers = merge_headers_case_insensitive(
+        get_default_browser_headers(),
+        _get_env_custom_headers(),
+    )
 
-    # Optional proxy configuration
-    proxy_env = os.getenv("JSONRPC_MCP_PROXY", "").strip()
-    if proxy_env:
-        os.environ.setdefault("HTTP_PROXY", proxy_env)
-        os.environ.setdefault("HTTPS_PROXY", proxy_env)
-
-    return {
+    config: dict[str, Any] = {
         "timeout": timeout,
         "verify": verify,
         "follow_redirects": follow_redirects,
@@ -211,6 +230,13 @@ async def get_http_client_config() -> dict[str, Any]:
         "trust_env": True,
         "max_size": max_size,
     }
+
+    # Optional proxy configuration (pass directly to httpx instead of mutating process env)
+    proxy_env = os.getenv("JSONRPC_MCP_PROXY", "").strip()
+    if proxy_env:
+        config["proxy"] = proxy_env
+
+    return config
 
 
 _NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
@@ -426,29 +452,66 @@ async def _read_response_bytes_bounded(response: httpx.Response, max_size: int) 
                 "decompressor": _make_zlib_decompressor(enc),
                 "tried_raw_deflate": False,
                 "produced": 0,
+                "members": 1,
+                "pending_magic": b"",
+                "stopped": False,
             }
             for enc in reversed(active_encodings)
         ]
 
         def _feed_stage(stage: dict[str, Any], data: bytes) -> bytes:
-            if not data or stage["decompressor"].eof:
+            if not data or stage["stopped"]:
                 return b""
-            remaining = max_size - stage["produced"]
-            if remaining < 0:
-                raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
-            try:
-                out = stage["decompressor"].decompress(data, remaining + 1)
-            except zlib.error:
-                if stage["enc"] == "deflate" and not stage["tried_raw_deflate"] and stage["produced"] == 0:
-                    stage["tried_raw_deflate"] = True
-                    stage["decompressor"] = _make_zlib_decompressor("deflate", raw_deflate=True)
+
+            is_gzip = stage["enc"] in {"gzip", "x-gzip"}
+            produced_parts = bytearray()
+
+            while data:
+                if stage["decompressor"].eof:
+                    if not is_gzip:
+                        stage["stopped"] = True
+                        break
+                    candidate = stage["pending_magic"] + data
+                    stage["pending_magic"] = b""
+                    if candidate == _GZIP_MAGIC[:1]:
+                        stage["pending_magic"] = candidate
+                        break
+                    if not candidate.startswith(_GZIP_MAGIC):
+                        stage["stopped"] = True
+                        break
+                    if stage["members"] >= _MAX_GZIP_MEMBERS:
+                        raise ValueError("Too many concatenated gzip members")
+                    stage["members"] += 1
+                    stage["decompressor"] = _make_zlib_decompressor(stage["enc"])
+                    data = candidate
+
+                remaining = max_size - stage["produced"]
+                if remaining < 0:
+                    raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+                try:
                     out = stage["decompressor"].decompress(data, remaining + 1)
+                except zlib.error:
+                    if stage["enc"] == "deflate" and not stage["tried_raw_deflate"] and stage["produced"] == 0:
+                        stage["tried_raw_deflate"] = True
+                        stage["decompressor"] = _make_zlib_decompressor("deflate", raw_deflate=True)
+                        out = stage["decompressor"].decompress(data, remaining + 1)
+                    else:
+                        raise
+                if len(out) > remaining or stage["decompressor"].unconsumed_tail:
+                    raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
+                stage["produced"] += len(out)
+                produced_parts.extend(out)
+
+                if stage["decompressor"].eof:
+                    data = stage["decompressor"].unused_data
+                    if not data:
+                        if not is_gzip:
+                            stage["stopped"] = True
+                        break
                 else:
-                    raise
-            if len(out) > remaining or stage["decompressor"].unconsumed_tail:
-                raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
-            stage["produced"] += len(out)
-            return out
+                    break
+
+            return bytes(produced_parts)
 
         chunks = bytearray()
         async for raw_chunk in response.aiter_raw():
@@ -463,7 +526,7 @@ async def _read_response_bytes_bounded(response: httpx.Response, max_size: int) 
                 if len(chunks) + len(data) > max_size:
                     raise ValueError(f"Response size exceeds maximum allowed ({max_size} bytes)")
                 chunks.extend(data)
-            if stages[0]["decompressor"].eof:
+            if stages[0]["stopped"]:
                 break
 
         # Flush each stage in order with default small buffer (flush's arg is initial buffer size, not a cap).
@@ -516,7 +579,7 @@ async def fetch_url_content(
     url: str, 
     as_json: bool = True, 
     method: str = "GET", 
-    data: dict | str | None = None,
+    data: dict | list | str | bytes | None = None,
     headers: dict[str, str] | None = None,
     output_format: str = "markdown"
 ) -> str:
@@ -537,28 +600,38 @@ async def fetch_url_content(
     Raises:
         httpx.RequestError: For network-related errors
         json.JSONDecodeError: If as_json=True and content is not valid JSON
-        ValueError: If URL is invalid or unsafe
+        ValueError: If URL, method, headers, data, or output_format is invalid or unsafe
     """
+    if not isinstance(method, str) or not method.strip():
+        raise ValueError("HTTP method must be a non-empty string")
+    if headers is not None and not isinstance(headers, dict):
+        raise ValueError("HTTP headers must be a mapping of string keys and values")
+    if not as_json:
+        _validate_output_format(output_format)
+
+    # Fast local URL/IP validation before creating the HTTP client; DNS resolution
+    # is enforced per hop in `_validate_hop` and pinned at connect time on direct TCP sockets.
+    hostname, _ = _parse_and_check_url(url)
+    _try_parse_ip_literal(hostname)
+
     config = await get_http_client_config()
     max_size = config.pop("max_size", 10 * 1024 * 1024)  # Remove from client config
     timeout = config.get("timeout")
-
-    # Validate initial URL before creating HTTP client
-    await _async_validate_url(url, timeout=timeout)
 
     original_origin = _origin(httpx.URL(url))
     user_header_names = {
         name.lower() for name in _get_env_custom_headers()
     } | {name.lower() for name in (headers or {})}
 
-    # Merge additional headers with config headers (user headers override defaults)
+    # Merge additional headers case-insensitively over config headers
     if headers:
-        merged_headers = httpx.Headers(config.get("headers"))
-        merged_headers.update(headers)
-        config["headers"] = dict(merged_headers)
+        config["headers"] = merge_headers_case_insensitive(
+            config.get("headers") or {},
+            headers,
+        )
     follow_redirects = config.pop("follow_redirects", True)
 
-    # Validate every request hop (including redirects)
+    # Validate every request hop (including initial request and redirects)
     async def _validate_hop(request: httpx.Request) -> None:
         await _async_validate_url(str(request.url), timeout=timeout)
 
@@ -573,13 +646,15 @@ async def fetch_url_content(
         if isinstance(transport, httpx.AsyncHTTPTransport) and isinstance(transport._pool, httpcore.AsyncConnectionPool):
             transport._pool._network_backend = _SSRFProtectedNetworkBackend(transport._pool._network_backend)
         # Handle different HTTP methods
-        method = method.upper()
+        method = method.strip().upper()
         request_kwargs: dict[str, Any] = {}
-        if method not in {"GET", "DELETE", "HEAD", "OPTIONS"} and data is not None:
-            if isinstance(data, dict):
+        if method not in BODY_DISALLOWED_METHODS and data is not None:
+            if isinstance(data, (dict, list)):
                 request_kwargs["json"] = data
-            else:
+            elif isinstance(data, (str, bytes)):
                 request_kwargs["content"] = data
+            else:
+                raise ValueError(f"Unsupported request data type: {type(data).__name__}")
 
         request = client.build_request(method, url, **request_kwargs)
         redirects = 0
@@ -615,7 +690,9 @@ async def fetch_url_content(
                 await response.aclose()
 
         if not raw_bytes:
-            return "" if as_json else extract_text_content("", output_format)
+            if as_json:
+                raise json.JSONDecodeError("Response body is empty", "", 0)
+            return extract_text_content("", output_format)
 
         try:
             text_content = raw_bytes.decode(encoding, errors="replace")
@@ -644,7 +721,7 @@ def _get_batch_limits() -> tuple[int, int]:
     max_batch_str = os.getenv("JSONRPC_MCP_MAX_BATCH_SIZE", "").strip()
     try:
         max_batch_size = int(max_batch_str) if max_batch_str else 50
-        if max_batch_size <= 0 or max_batch_size > 500:
+        if max_batch_size <= 0 or max_batch_size > MAX_BATCH_SIZE_LIMIT:
             max_batch_size = 50
     except ValueError:
         max_batch_size = 50
@@ -652,7 +729,7 @@ def _get_batch_limits() -> tuple[int, int]:
     max_concurrency_str = os.getenv("JSONRPC_MCP_MAX_CONCURRENCY", "").strip()
     try:
         max_concurrency = int(max_concurrency_str) if max_concurrency_str else 10
-        if max_concurrency <= 0 or max_concurrency > 100:
+        if max_concurrency <= 0 or max_concurrency > MAX_CONCURRENCY_LIMIT:
             max_concurrency = 10
     except ValueError:
         max_concurrency = 10
@@ -672,6 +749,9 @@ async def batch_fetch_urls(requests: list[str | dict[str, Any]], as_json: bool =
     Returns:
         List of dictionaries with 'url', 'success', 'content', and optional 'error' keys
     """
+    if not as_json:
+        _validate_output_format(output_format)
+
     max_batch_size, max_concurrency = _get_batch_limits()
     if len(requests) > max_batch_size:
         raise ValueError(f"Batch size ({len(requests)}) exceeds maximum allowed ({max_batch_size})")
@@ -685,21 +765,23 @@ async def batch_fetch_urls(requests: list[str | dict[str, Any]], as_json: bool =
                     # Simple URL string
                     content = await fetch_url_content(request, as_json=as_json, output_format=output_format)
                     return {"url": request, "success": True, "content": content}
-                else:
-                    # Request object with additional parameters
-                    url = request.get("url", "")
-                    method = request.get("method", "GET")
-                    data = request.get("data")
-                    headers = request.get("headers")
-                    request_output_format = request.get("output_format", output_format)
-                    
-                    content = await fetch_url_content(
-                        url, as_json=as_json, method=method, data=data, headers=headers, 
-                        output_format=request_output_format
-                    )
-                    return {"url": url, "success": True, "content": content}
+                if not isinstance(request, dict):
+                    raise ValueError("Each request must be a URL string or a request object")
+
+                # Request object with additional parameters
+                url = request.get("url", "")
+                method = request.get("method", "GET")
+                data = request.get("data")
+                headers = request.get("headers")
+                request_output_format = request.get("output_format", output_format)
+                
+                content = await fetch_url_content(
+                    url, as_json=as_json, method=method, data=data, headers=headers, 
+                    output_format=request_output_format
+                )
+                return {"url": url, "success": True, "content": content}
         except Exception as e:
-            url = request if isinstance(request, str) else request.get("url", "")
+            url = request if isinstance(request, str) else (request.get("url", "") if isinstance(request, dict) else "")
             return {"url": url, "success": False, "error": str(e)}
     
     tasks = [fetch_single(request) for request in requests]
@@ -724,30 +806,62 @@ async def batch_extract_json(url_patterns: list[dict[str, Any]]) -> list[dict[st
 
     semaphore = asyncio.Semaphore(max_concurrency)
 
-    # Group requests by URL and request parameters to minimize HTTP requests
-    request_groups = {}
+    # Group requests by URL and normalized request parameters to minimize HTTP requests
+    request_groups: dict[str, dict[str, Any]] = {}
+    immediate_failures: list[tuple[int, dict[str, Any]]] = []
+
+    def _record_failure(index: int, url: str, pattern: Any, method: Any, error: str) -> None:
+        immediate_failures.append((index, {
+            "url": url,
+            "pattern": pattern if isinstance(pattern, str) else "",
+            "method": method if isinstance(method, str) else str(method),
+            "success": False,
+            "error": error,
+        }))
+
     for i, item in enumerate(url_patterns):
+        if not isinstance(item, dict):
+            _record_failure(i, "", "", "GET", "Each request must be an object with a 'url' key")
+            continue
+
         url = item.get("url", "")
         pattern = item.get("pattern", "")
-        method = item.get("method", "GET")
+        raw_method = item.get("method", "GET")
         data = item.get("data")
         headers = item.get("headers")
-        
-        if not url:
-            # Handle missing URL case immediately
+
+        if not url or not isinstance(url, str):
+            _record_failure(i, url if isinstance(url, str) else "", pattern, raw_method if isinstance(raw_method, str) else "GET", "Missing URL")
             continue
-        
-        # Create a unique key for the same URL with same request parameters
-        import hashlib
+        if not isinstance(raw_method, str) or not raw_method.strip():
+            _record_failure(i, url, pattern, raw_method, "HTTP method must be a non-empty string")
+            continue
+        if headers is not None and not isinstance(headers, dict):
+            _record_failure(i, url, pattern, raw_method.strip().upper(), "HTTP headers must be a mapping of string keys and values")
+            continue
+
+        method = raw_method.strip().upper()
+        normalized_headers = (
+            {str(k).lower(): str(v) for k, v in headers.items()}
+            if headers
+            else None
+        )
+        # Create a unique key for the same URL with same normalized request parameters
         request_key = (
             f"{url}:{method}:"
             f"{json.dumps(data, sort_keys=True) if data is not None else ''}:"
-            f"{json.dumps(headers, sort_keys=True) if headers else ''}"
+            f"{json.dumps(normalized_headers, sort_keys=True) if normalized_headers else ''}"
         )
         request_hash = hashlib.md5(request_key.encode()).hexdigest()
-        
+
         if request_hash not in request_groups:
-            request_groups[request_hash] = {"url": url, "method": method, "data": data, "headers": headers, "patterns": []}
+            request_groups[request_hash] = {
+                "url": url,
+                "method": method,
+                "data": data,
+                "headers": headers,
+                "patterns": [],
+            }
         request_groups[request_hash]["patterns"].append((i, pattern))
     
     # Fetch each unique request once
@@ -800,23 +914,9 @@ async def batch_extract_json(url_patterns: list[dict[str, Any]]) -> list[dict[st
     request_results = await asyncio.gather(*tasks)
     
     # Flatten results and sort by original index to maintain order
-    all_results = []
+    all_results: list[tuple[int, dict[str, Any]]] = list(immediate_failures)
     for request_result_group in request_results:
         all_results.extend(request_result_group)
-    
-    # Handle missing URLs
-    for i, item in enumerate(url_patterns):
-        url = item.get("url", "")
-        pattern = item.get("pattern", "")
-        method = item.get("method", "GET")
-        if not url:
-            all_results.append((i, {
-                "url": url, 
-                "pattern": pattern, 
-                "method": method,
-                "success": False, 
-                "error": "Missing URL"
-            }))
     
     # Sort by index and return just the results
     all_results.sort(key=lambda x: x[0])

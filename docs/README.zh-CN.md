@@ -134,22 +134,17 @@ claude mcp add fetch-jsonpath-mcp -- uvx fetch-jsonpath-mcp
 uv sync
 ```
 
-### 2. 启动演示服务器（可选）
-
-```bash
-# 在端口 8080 启动演示服务器
-uv run demo/demo_server.py
-```
-
-### 3. 运行 MCP 服务器
+### 2. 运行 MCP 服务器
 
 ```bash
 uv run fetch-jsonpath-mcp
 ```
 
-## 演示服务器数据
+> **SSRF 防护说明**：出于安全考虑，默认禁止访问 `localhost`、回环、链路本地及私网地址。`demo/demo_server.py` 仅作为示例数据结构参考；实际测试 CLI 或 MCP 服务器时请使用公开可访问的 HTTP/HTTPS 接口。
 
-位于 `http://localhost:8080` 的演示服务器返回：
+## 示例 JSON 数据
+
+假设接口 `https://api.example.com/data` 返回：
 
 ```json
 {
@@ -171,7 +166,7 @@ uv run fetch-jsonpath-mcp
 {
   "name": "fetch-json",
   "arguments": {
-    "url": "http://localhost:8080",
+    "url": "https://api.example.com/data",
     "pattern": "foo[*].baz",
     "method": "GET"
   }
@@ -183,7 +178,7 @@ uv run fetch-jsonpath-mcp
 - `url`（必需）：目标 URL
 - `pattern`（可选）：JSONPath 模式用于数据提取
 - `method`（可选）：HTTP 方法（GET、POST、PUT、DELETE 等）- 默认值："GET"
-- `data`（可选）：POST/PUT 请求的请求体
+- `data`（可选）：POST/PUT/PATCH 请求的请求体（支持 JSON 对象、数组或字符串）
 - `headers`（可选）：额外的 HTTP 请求头
 
 ### `fetch-text`
@@ -193,12 +188,12 @@ uv run fetch-jsonpath-mcp
 {
   "name": "fetch-text",
   "arguments": {
-    "url": "http://localhost:8080",
+    "url": "https://example.com",
     "output_format": "clean_text"
   }
 }
 ```
-返回：JSON 数据的清洁文本表示
+返回：网页内容的清洁文本表示
 
 **输出格式：**
 - `"markdown"`（默认）：将 HTML 转换为清洁的 Markdown 格式
@@ -208,7 +203,7 @@ uv run fetch-jsonpath-mcp
 **参数：**
 - `url`（必需）：目标 URL
 - `method`（可选）：HTTP 方法 - 默认值："GET"
-- `data`（可选）：POST/PUT 请求的请求体
+- `data`（可选）：POST/PUT/PATCH 请求的请求体（支持 JSON 对象、数组或字符串）
 - `headers`（可选）：额外的 HTTP 请求头
 - `output_format`（可选）：输出格式 - 默认值："markdown"
 
@@ -220,19 +215,19 @@ uv run fetch-jsonpath-mcp
   "name": "batch-fetch-json",
   "arguments": {
     "requests": [
-      {"url": "http://localhost:8080", "pattern": "foo[*].baz"},
-      {"url": "http://localhost:8080", "pattern": "bar.items[*]"}
+      {"url": "https://api.example.com/data", "pattern": "foo[*].baz"},
+      {"url": "https://api.example.com/data", "pattern": "bar.items[*]"}
     ]
   }
 }
 ```
-返回：`[{"url": "http://localhost:8080", "pattern": "foo[*].baz", "success": true, "content": [1, 2]}, {"url": "http://localhost:8080", "pattern": "bar.items[*]", "success": true, "content": [10, 20, 30]}]`
+返回：`[{"url": "https://api.example.com/data", "pattern": "foo[*].baz", "method": "GET", "success": true, "content": [1, 2]}, {"url": "https://api.example.com/data", "pattern": "bar.items[*]", "method": "GET", "success": true, "content": [10, 20, 30]}]`
 
 **请求对象参数：**
 - `url`（必需）：目标 URL
 - `pattern`（可选）：JSONPath 模式
 - `method`（可选）：HTTP 方法 - 默认值："GET"
-- `data`（可选）：请求体
+- `data`（可选）：请求体（JSON 对象、数组或字符串）
 - `headers`（可选）：额外的 HTTP 请求头
 
 ### `batch-fetch-text`
@@ -243,14 +238,14 @@ uv run fetch-jsonpath-mcp
   "name": "batch-fetch-text",
   "arguments": {
     "requests": [
-      "http://localhost:8080",
-      {"url": "http://localhost:8080", "output_format": "raw_html"}
+      "https://example.com",
+      {"url": "https://example.com", "output_format": "raw_html"}
     ],
     "output_format": "markdown"
   }
 }
 ```
-返回：`[{"url": "http://localhost:8080", "success": true, "content": "# 演示服务器数据\n\n..."}, {"url": "http://localhost:8080", "success": true, "content": "{\"foo\": [{\"baz\": 1, \"qux\": \"a\"}, {\"baz\": 2, \"qux\": \"b\"}]..."}]`
+返回：`[{"url": "https://example.com", "success": true, "content": "Example Domain\n\n..."}, {"url": "https://example.com", "success": true, "content": "<!doctype html>..."}]`
 
 **支持：**
 - 简单的 URL 字符串
