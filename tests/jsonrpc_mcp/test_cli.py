@@ -258,6 +258,17 @@ def test_cli_sanitizes_ansi_escapes_on_tty_only():
     )
     assert "\x1b[31m" in pipe_out.getvalue()
 
+    cr_out = FakeTTY()
+    render_text_result(
+        url="https://example.com",
+        output_format="text",
+        content="line1\r\nreal\rFAKE\x9b31m",
+        as_json=False,
+        compact=False,
+        stdout=cr_out,
+    )
+    assert cr_out.getvalue() == "line1\nrealFAKE31m\n"
+
 
 def test_cli_argument_errors_honor_json_mode(capsys):
     code = run_cli(["json", "--json"])

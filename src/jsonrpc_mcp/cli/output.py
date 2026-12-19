@@ -11,14 +11,14 @@ from typing import Any, TextIO
 from .errors import CliError
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 def _sanitize_for_tty(text: str, stream: TextIO) -> str:
     """Strip ANSI escape sequences and control characters when writing to an interactive TTY."""
     if not bool(getattr(stream, "isatty", lambda: False)()):
         return text
-    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    cleaned = _ANSI_ESCAPE_RE.sub("", text.replace("\r\n", "\n"))
     return _CONTROL_CHARS_RE.sub("", cleaned)
 
 
