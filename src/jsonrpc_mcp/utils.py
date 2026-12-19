@@ -699,7 +699,11 @@ async def batch_extract_json(url_patterns: list[dict[str, Any]]) -> list[dict[st
         
         # Create a unique key for the same URL with same request parameters
         import hashlib
-        request_key = f"{url}:{method}:{json.dumps(data, sort_keys=True) if data else ''}:{json.dumps(headers, sort_keys=True) if headers else ''}"
+        request_key = (
+            f"{url}:{method}:"
+            f"{json.dumps(data, sort_keys=True) if data is not None else ''}:"
+            f"{json.dumps(headers, sort_keys=True) if headers else ''}"
+        )
         request_hash = hashlib.md5(request_key.encode()).hexdigest()
         
         if request_hash not in request_groups:
