@@ -144,6 +144,20 @@ def get_default_browser_headers() -> dict[str, str]:
     }
 
 
+def _get_env_custom_headers() -> dict[str, str]:
+    """Parse custom request headers from the environment."""
+    headers_env = os.getenv("JSONRPC_MCP_HEADERS", "").strip()
+    if not headers_env:
+        return {}
+    try:
+        parsed = json.loads(headers_env)
+    except Exception:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(key): str(value) for key, value in parsed.items()}
+
+
 async def get_http_client_config() -> dict[str, Any]:
     """Get HTTP client configuration from environment variables."""
     import os
@@ -177,17 +191,7 @@ async def get_http_client_config() -> dict[str, Any]:
     # Start with default browser headers
     headers = get_default_browser_headers().copy()
     
-    # Optional headers as JSON string (will override defaults)
-    headers_env = os.getenv("JSONRPC_MCP_HEADERS", "").strip()
-    if headers_env:
-        try:
-            parsed = json.loads(headers_env)
-            if isinstance(parsed, dict):
-                custom_headers = {str(k): str(v) for k, v in parsed.items()}
-                headers.update(custom_headers)
-        except Exception:
-            # If parsing fails, keep the default headers
-            pass
+    headers.update(_get_env_custom_headers())
 
     # Optional proxy configuration
     proxy_env = os.getenv("JSONRPC_MCP_PROXY", "").strip()
@@ -479,6 +483,29 @@ async def _read_response_bytes_bounded(response: httpx.Response, max_size: int) 
     raise ValueError(f"Unsupported Content-Encoding: {raw_encoding}")
 
 
+def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
+    """Return the normalized origin tuple for a URL."""
+    scheme = url.scheme.lower()
+    port = url.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return scheme, url.host.lower(), port
+
+
+def _strip_user_headers(request: httpx.Request, names: set[str]) -> None:
+    defaults = {
+        name.lower(): (name, value)
+        for name, value in get_default_browser_headers().items()
+    }
+    for name in names:
+        normalized = name.lower()
+        if normalized in request.headers:
+            del request.headers[normalized]
+        if normalized in defaults:
+            default_name, default_value = defaults[normalized]
+            request.headers[default_name] = default_value
+
+
 async def fetch_url_content(
     url: str, 
     as_json: bool = True, 
@@ -512,6 +539,11 @@ async def fetch_url_content(
 
     # Validate initial URL before creating HTTP client
     await _async_validate_url(url, timeout=timeout)
+
+    original_origin = _origin(httpx.URL(url))
+    user_header_names = {
+        name.lower() for name in _get_env_custom_headers()
+    } | {name.lower() for name in (headers or {})}
 
     # Merge additional headers with config headers (user headers override defaults)
     if headers:
@@ -553,6 +585,8 @@ async def fetch_url_content(
                     if redirects >= client.max_redirects:
                         raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
                     request = client._build_redirect_request(request, response)
+                    if _origin(request.url) != original_origin:
+                        _strip_user_headers(request, user_header_names)
                     redirects += 1
                     continue
 

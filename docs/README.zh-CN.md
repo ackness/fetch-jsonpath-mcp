@@ -307,6 +307,7 @@ export JSONRPC_MCP_PROXY="http://proxy.example.com:8080"
 - 安全头：现代浏览器的 Sec-Fetch-* 头
 
 `JSONRPC_MCP_HEADERS` 中的自定义请求头在冲突时会覆盖默认值。
+自定义请求头（来自 `JSONRPC_MCP_HEADERS` 或单个请求的 `headers`）仅发送到原始源站；重定向离开该源站时会被移除。
 
 ## 开发
 

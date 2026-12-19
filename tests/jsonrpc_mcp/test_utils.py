@@ -10,13 +10,25 @@ import pytest
 
 from jsonrpc_mcp.utils import (
     _get_batch_limits,
+    _origin,
     _SSRFProtectedNetworkBackend,
     batch_extract_json,
     batch_fetch_urls,
     fetch_url_content,
+    get_default_browser_headers,
     get_http_client_config,
     validate_url,
 )
+
+
+def _mock_client_factory(transport: httpx.MockTransport):
+    real_async_client = httpx.AsyncClient
+
+    def factory(**kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(**kwargs)
+
+    return factory
 
 
 @pytest.mark.asyncio
@@ -855,6 +867,103 @@ async def test_fetch_url_content_allows_redirect_to_public_target():
         result = await fetch_url_content("http://public1.example.test/start", as_json=True)
 
     assert result == '{"ok": true}'
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_strips_user_headers_on_cross_origin_redirect():
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        if request.url.host == "origin-a.example.test":
+            return httpx.Response(302, headers={"Location": "http://origin-b.example.test/final"})
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_HEADERS": '{"X-Env-Token": "t"}'}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        result = await fetch_url_content(
+            "http://origin-a.example.test/start",
+            as_json=True,
+            headers={"X-API-Key": "secret", "Accept": "text/plain"},
+        )
+
+    assert result == '{"ok":true}'
+    first, second = seen_headers
+    assert first["x-api-key"] == "secret"
+    assert first["x-env-token"] == "t"
+    assert first["accept"] == "text/plain"
+    assert "x-api-key" not in second
+    assert "x-env-token" not in second
+    assert second["accept"] == get_default_browser_headers()["Accept"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_keeps_user_headers_on_same_origin_redirect():
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"Location": "/final"})
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_HEADERS": '{"X-Env-Token": "t"}'}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        result = await fetch_url_content(
+            "http://origin-a.example.test/start",
+            as_json=True,
+            headers={"X-API-Key": "secret", "Accept": "text/plain"},
+        )
+
+    assert result == '{"ok":true}'
+    assert seen_headers[1]["x-api-key"] == "secret"
+    assert seen_headers[1]["x-env-token"] == "t"
+    assert seen_headers[1]["accept"] == "text/plain"
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_content_does_not_restore_user_headers_after_returning_to_origin():
+    seen_requests: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((request.url.host, dict(request.headers)))
+        if request.url.host == "origin-a.example.test" and request.url.path == "/start":
+            return httpx.Response(302, headers={"Location": "http://origin-b.example.test/middle"})
+        if request.url.host == "origin-b.example.test":
+            return httpx.Response(302, headers={"Location": "http://origin-a.example.test/final"})
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_HEADERS": '{"X-Env-Token": "t"}'}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        result = await fetch_url_content(
+            "http://origin-a.example.test/start",
+            as_json=True,
+            headers={"X-API-Key": "secret", "Accept": "text/plain"},
+        )
+
+    assert result == '{"ok":true}'
+    assert len(seen_requests) == 3
+    _, final_headers = seen_requests[-1]
+    assert "x-api-key" not in final_headers
+    assert "x-env-token" not in final_headers
+    assert final_headers["accept"] == get_default_browser_headers()["Accept"]
+
+
+def test_origin_normalizes_default_ports_and_includes_scheme():
+    assert _origin(httpx.URL("http://a.com")) == _origin(httpx.URL("http://a.com:80"))
+    assert _origin(httpx.URL("https://a.com")) != _origin(httpx.URL("http://a.com"))
 
 
 @pytest.mark.asyncio

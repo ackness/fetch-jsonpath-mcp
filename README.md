@@ -308,6 +308,7 @@ export JSONRPC_MCP_PROXY="http://proxy.example.com:8080"
 - Security headers: Sec-Fetch-* headers for modern browsers
 
 Custom headers in `JSONRPC_MCP_HEADERS` will override defaults when there are conflicts.
+Custom headers (from `JSONRPC_MCP_HEADERS` or per-request `headers`) are only sent to the original origin and are dropped when a redirect leaves it.
 
 ## Development
 
