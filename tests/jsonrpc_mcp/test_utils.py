@@ -902,6 +902,79 @@ async def test_fetch_url_content_strips_user_headers_on_cross_origin_redirect():
 
 
 @pytest.mark.asyncio
+async def test_cross_origin_307_keeps_redirect_transport_headers_and_body():
+    seen_requests: list[tuple[dict[str, str], bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((dict(request.headers), request.content))
+        if request.url.host == "a.example":
+            return httpx.Response(307, headers={"Location": "http://b.example/final"})
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_HEADERS": ""}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        result = await fetch_url_content(
+            "http://a.example/start",
+            as_json=True,
+            method="POST",
+            data={"value": "payload"},
+            headers={
+                "Host": "a.example",
+                "Content-Type": "application/json",
+                "X-API-Key": "s",
+            },
+        )
+
+    assert result == '{"ok":true}'
+    (first_headers, first_body), (second_headers, second_body) = seen_requests
+    assert first_headers["host"] == "a.example"
+    assert second_headers["host"] == "b.example"
+    assert second_body == first_body
+    assert second_headers["content-type"] == "application/json"
+    assert int(second_headers["content-length"]) == len(second_body)
+    assert "x-api-key" not in second_headers
+
+
+@pytest.mark.asyncio
+async def test_cross_origin_redirect_drops_caller_cookie_but_keeps_destination_cookie():
+    seen_cookies: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_cookies.append(
+            (request.url.host, request.url.path, request.headers.get("cookie"))
+        )
+        if request.url.host == "a.example":
+            return httpx.Response(302, headers={"Location": "http://b.example/first"})
+        if request.url.path == "/first":
+            return httpx.Response(
+                302,
+                headers={"Location": "/final", "Set-Cookie": "sess=b; Path=/"},
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    with (
+        patch.dict("os.environ", {"JSONRPC_MCP_HEADERS": ""}),
+        patch("jsonrpc_mcp.utils._async_resolve_and_validate_host", return_value=["93.184.216.34"]),
+        patch("httpx.AsyncClient", side_effect=_mock_client_factory(transport)),
+    ):
+        result = await fetch_url_content(
+            "http://a.example/start",
+            as_json=True,
+            headers={"Cookie": "caller=1"},
+        )
+
+    assert result == '{"ok":true}'
+    assert seen_cookies[0] == ("a.example", "/start", "caller=1")
+    assert "caller=1" not in (seen_cookies[1][2] or "")
+    assert seen_cookies[2] == ("b.example", "/final", "sess=b")
+
+
+@pytest.mark.asyncio
 async def test_fetch_url_content_keeps_user_headers_on_same_origin_redirect():
     seen_headers: list[dict[str, str]] = []
 

@@ -13,6 +13,10 @@ from bs4 import BeautifulSoup
 from jsonpath_ng import parse
 from jsonpath_ng.ext import parse as ext_parse
 
+_REDIRECT_PRESERVED_HEADERS = frozenset(
+    {"host", "content-length", "transfer-encoding", "cookie", "content-type"}
+)
+
 
 def extract_json(json_str: str, pattern: str) -> list:
     """
@@ -499,6 +503,8 @@ def _strip_user_headers(request: httpx.Request, names: set[str]) -> None:
     }
     for name in names:
         normalized = name.lower()
+        if normalized in _REDIRECT_PRESERVED_HEADERS:
+            continue
         if normalized in request.headers:
             del request.headers[normalized]
         if normalized in defaults:
