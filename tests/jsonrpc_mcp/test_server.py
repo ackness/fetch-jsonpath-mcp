@@ -4,8 +4,8 @@ import httpx
 import mcp.types as types
 import pytest
 
-from jsonrpc_mcp.server import handle_call_tool, handle_get_json
-from jsonrpc_mcp.utils import batch_extract_json, batch_fetch_urls, fetch_url_content
+from jsonrpc_mcp.server import handle_call_tool, handle_get_json, handle_list_tools
+from jsonrpc_mcp.utils import batch_extract_json, batch_fetch_urls, extract_json, fetch_url_content
 
 
 @pytest.mark.asyncio
@@ -98,18 +98,26 @@ async def test_batch_extract_json():
 
 @pytest.mark.asyncio
 async def test_handle_call_tool_missing_url():
-    """Test tool call with missing URL"""
-    result = await handle_call_tool("fetch-json", {})
-    assert len(result) == 1
-    assert "Missing required property: url" in result[0].text
+    """Test tool call with missing or empty URL returns isError=True"""
+    for args in ({}, {"url": ""}):
+        res_json = await handle_call_tool("fetch-json", args)
+        assert isinstance(res_json, types.CallToolResult)
+        assert res_json.isError is True
+        assert "Missing required property: url" in res_json.content[0].text
+
+        res_text = await handle_call_tool("fetch-text", args)
+        assert isinstance(res_text, types.CallToolResult)
+        assert res_text.isError is True
+        assert "Missing required property: url" in res_text.content[0].text
 
 
 @pytest.mark.asyncio
 async def test_handle_call_tool_unknown_tool():
-    """Test call to unknown tool"""
+    """Test call to unknown tool returns isError=True"""
     result = await handle_call_tool("unknown-tool", {})
-    assert len(result) == 1
-    assert "Unknown tool: unknown-tool" in result[0].text
+    assert isinstance(result, types.CallToolResult)
+    assert result.isError is True
+    assert "Unknown tool: unknown-tool" in result.content[0].text
 
 
 @pytest.mark.asyncio
@@ -149,12 +157,50 @@ async def test_handle_call_tool_batch_fetch_text():
 
 @pytest.mark.asyncio
 async def test_handle_call_tool_batch_missing_params():
-    """Test batch tools with missing parameters"""
-    result = await handle_call_tool("batch-fetch-json", {})
-    assert "Missing or empty 'requests' array" in result[0].text
-    
-    result = await handle_call_tool("batch-fetch-text", {})
-    assert "Missing or empty 'requests' array" in result[0].text
+    """Test batch tools with missing or empty requests return isError=True"""
+    for args in ({}, {"requests": []}):
+        res_json = await handle_call_tool("batch-fetch-json", args)
+        assert isinstance(res_json, types.CallToolResult)
+        assert res_json.isError is True
+        assert "Missing or empty 'requests' array" in res_json.content[0].text
+
+        res_text = await handle_call_tool("batch-fetch-text", args)
+        assert isinstance(res_text, types.CallToolResult)
+        assert res_text.isError is True
+        assert "Missing or empty 'requests' array" in res_text.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_list_tools_schemas_and_examples():
+    """Verify tool schemas expose output_format, array data, non-empty bounds, and valid examples."""
+    tools = {tool.name: tool for tool in await handle_list_tools()}
+
+    assert tools["fetch-json"].inputSchema["properties"]["url"]["minLength"] == 1
+    assert "array" in tools["fetch-json"].inputSchema["properties"]["data"]["type"]
+    assert tools["fetch-text"].inputSchema["properties"]["url"]["minLength"] == 1
+    assert tools["batch-fetch-json"].inputSchema["properties"]["requests"]["minItems"] == 1
+    assert tools["batch-fetch-text"].inputSchema["properties"]["requests"]["minItems"] == 1
+
+    batch_text_props = tools["batch-fetch-text"].inputSchema["properties"]
+    assert "output_format" in batch_text_props
+    assert batch_text_props["output_format"]["enum"] == ["markdown", "clean_text", "raw_html"]
+
+    # Ensure the split example in fetch-json schema description is valid JSONPath
+    pattern_desc = tools["fetch-json"].inputSchema["properties"]["pattern"]["description"]
+    assert '$.csv.`split(",", *, -1)`' in pattern_desc
+    assert extract_json('{"csv": "a,b,c"}', '$.csv.`split(",", *, -1)`') == [["a", "b", "c"]]
+
+
+@pytest.mark.asyncio
+async def test_handle_call_tool_batch_text_invalid_output_format_sets_is_error():
+    """Invalid top-level output_format on batch-fetch-text returns isError=True."""
+    res = await handle_call_tool(
+        "batch-fetch-text",
+        {"requests": ["https://example.com"], "output_format": "bogus"},
+    )
+    assert isinstance(res, types.CallToolResult)
+    assert res.isError is True
+    assert "Unsupported output_format" in res.content[0].text
 
 
 @pytest.mark.asyncio
